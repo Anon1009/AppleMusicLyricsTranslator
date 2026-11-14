@@ -38,3 +38,7 @@ cd AppleMusicLyricsTranslator
 ./build_app.sh
 open dist/AppleMusicLyricsTranslator.app
 ```
+
+## 开源许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
