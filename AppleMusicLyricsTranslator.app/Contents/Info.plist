@@ -17,14 +17,14 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.1.0</string>
+    <string>1.2.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>需要读取 Apple Music（音乐）当前播放的曲目名称、歌手及播放进度，以同步显示并翻译歌词。</string>
+    <string>需要读取 Apple Music 或 Spotify 当前播放的曲目名称、歌手及播放进度，以同步显示并翻译歌词。</string>
 </dict>
 </plist>

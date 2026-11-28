@@ -12,19 +12,19 @@ final class MusicMonitor: ObservableObject {
     private var pollTimer: Timer?
     private var currentPollInterval: TimeInterval = 0
     private var interpolationTimer: Timer?
-    private var distributedObserver: NSObjectProtocol?
+    private var distributedObservers: [NSObjectProtocol] = []
     private var lastSyncDate: Date = Date()
     private var lastSyncedPosition: TimeInterval = 0
     private var isQueryInFlight = false
     private var artworkTask: Task<Void, Never>?
     private var loadedArtworkTrackKey: String = ""
 
-    private nonisolated static let appleScriptSource = """
+    private nonisolated static let appleMusicScriptSource = """
     if application "Music" is running then
         tell application "Music"
             set pState to (player state as string)
             if pState is "stopped" then
-                return {"stopped", "", "", "", 0, 0, ""}
+                return {"stopped", "", "", "", 0, 0, "", ""}
             end if
             set tName to ""
             set tArtist to ""
@@ -50,24 +50,69 @@ final class MusicMonitor: ObservableObject {
             try
                 set tLyrics to (lyrics of current track as string)
             end try
-            return {pState, tName, tArtist, tAlbum, tDur, tPos, tLyrics}
+            return {pState, tName, tArtist, tAlbum, tDur, tPos, tLyrics, ""}
         end tell
     else
-        return {"not_running", "", "", "", 0, 0, ""}
+        return {"not_running", "", "", "", 0, 0, "", ""}
+    end if
+    """
+
+    private nonisolated static let spotifyScriptSource = """
+    if application "Spotify" is running then
+        tell application "Spotify"
+            set pState to (player state as string)
+            if pState is "stopped" then
+                return {"stopped", "", "", "", 0, 0, "", ""}
+            end if
+            set tName to ""
+            set tArtist to ""
+            set tAlbum to ""
+            set tDur to 0
+            set tPos to 0
+            set tArtURL to ""
+            try
+                set tName to (name of current track as string)
+            end try
+            try
+                set tArtist to (artist of current track as string)
+            end try
+            try
+                set tAlbum to (album of current track as string)
+            end try
+            try
+                set tDur to ((duration of current track as real) / 1000.0)
+            end try
+            try
+                set tPos to (player position as real)
+            end try
+            try
+                set tArtURL to (artwork url of current track as string)
+            end try
+            return {pState, tName, tArtist, tAlbum, tDur, tPos, "", tArtURL}
+        end tell
+    else
+        return {"not_running", "", "", "", 0, 0, "", ""}
     end if
     """
 
     func start() {
         stop()
 
-        distributedObserver = DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("com.apple.Music.playerInfo"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.refreshNow()
+        let notificationNames = [
+            Notification.Name("com.apple.Music.playerInfo"),
+            Notification.Name("com.spotify.client.PlaybackStateChanged")
+        ]
+        for name in notificationNames {
+            let obs = DistributedNotificationCenter.default().addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.refreshNow()
+                }
             }
+            distributedObservers.append(obs)
         }
 
         schedulePollTimer(interval: 1.0)
@@ -82,10 +127,10 @@ final class MusicMonitor: ObservableObject {
     }
 
     func stop() {
-        if let observer = distributedObserver {
+        for observer in distributedObservers {
             DistributedNotificationCenter.default().removeObserver(observer)
-            distributedObserver = nil
         }
+        distributedObservers.removeAll()
         pollTimer?.invalidate()
         pollTimer = nil
         currentPollInterval = 0
@@ -108,8 +153,9 @@ final class MusicMonitor: ObservableObject {
         guard !isQueryInFlight else { return }
         isQueryInFlight = true
 
+        let preferredPlayer = currentTrack.player
         scriptQueue.async { [weak self] in
-            let result = Self.executeMusicQuery()
+            let result = Self.executeCombinedMediaQuery(preferredPlayer: preferredPlayer)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isQueryInFlight = false
@@ -126,15 +172,22 @@ final class MusicMonitor: ObservableObject {
 
     func seek(to position: TimeInterval) {
         let clamped = max(0, currentTrack.duration > 0 ? min(position, currentTrack.duration) : position)
-        // Optimistic immediate UI update
         lastSyncedPosition = clamped
         lastSyncDate = Date()
         interpolatedPosition = clamped
 
+        let targetAppName: String
+        switch currentTrack.player {
+        case .spotify:
+            targetAppName = "Spotify"
+        case .appleMusic, .none:
+            targetAppName = "Music"
+        }
+
         let formatted = String(format: "%.2f", clamped)
         let source = """
-        if application "Music" is running then
-            tell application "Music"
+        if application "\(targetAppName)" is running then
+            tell application "\(targetAppName)"
                 set player position to \(formatted)
             end tell
         end if
@@ -163,9 +216,10 @@ final class MusicMonitor: ObservableObject {
     }
 
     private func runControlCommand(_ command: String) {
+        let targetAppName = currentTrack.player == .spotify ? "Spotify" : "Music"
         let source = """
-        if application "Music" is running then
-            tell application "Music" to \(command)
+        if application "\(targetAppName)" is running then
+            tell application "\(targetAppName)" to \(command)
         end if
         """
         scriptQueue.async { [weak self] in
@@ -194,14 +248,13 @@ final class MusicMonitor: ObservableObject {
         switch result {
         case .success(let track):
             permissionErrorMessage = nil
-            let trackChanged = track.trackKey != currentTrack.trackKey
+            let trackChanged = track.trackKey != currentTrack.trackKey || track.player != currentTrack.player
             let stateChanged = track.isPlaying != currentTrack.isPlaying || track.isRunning != currentTrack.isRunning
 
             if trackChanged || stateChanged || track != currentTrack {
                 currentTrack = track
             }
 
-            // Dynamic power-saving polling frequency
             if track.isPlaying {
                 schedulePollTimer(interval: 0.8)
             } else if track.isRunning {
@@ -244,9 +297,68 @@ final class MusicMonitor: ObservableObject {
         case scriptError(String)
     }
 
-    private nonisolated static func executeMusicQuery() -> Result<TrackInfo, MusicScriptError> {
+    private nonisolated static func executeCombinedMediaQuery(
+        preferredPlayer: MediaPlayerSource
+    ) -> Result<TrackInfo, MusicScriptError> {
+        // Check running state cheaply via NSRunningApplication first so we never prompt for closed apps
+        let runningApps = NSWorkspace.shared.runningApplications
+        let musicRunning = runningApps.contains { $0.bundleIdentifier == "com.apple.Music" }
+        let spotifyRunning = runningApps.contains { $0.bundleIdentifier == "com.spotify.client" }
+
+        var candidates: [TrackInfo] = []
+        var permError: String?
+
+        if musicRunning {
+            switch querySingleApp(source: appleMusicScriptSource, player: .appleMusic) {
+            case .success(let info):
+                candidates.append(info)
+            case .failure(.permissionDenied(let msg)):
+                permError = msg
+            case .failure(.scriptError):
+                break
+            }
+        }
+
+        if spotifyRunning {
+            switch querySingleApp(source: spotifyScriptSource, player: .spotify) {
+            case .success(let info):
+                candidates.append(info)
+            case .failure(.permissionDenied(let msg)):
+                if permError == nil { permError = msg }
+            case .failure(.scriptError):
+                break
+            }
+        }
+
+        // Pick actively playing track first; prefer current player if both are playing
+        let playing = candidates.filter { $0.isPlaying && !$0.isEmpty }
+        if let active = playing.first(where: { $0.player == preferredPlayer }) ?? playing.first {
+            return .success(active)
+        }
+
+        // Otherwise pick paused track with valid metadata
+        let nonEmpty = candidates.filter { !$0.isEmpty }
+        if let paused = nonEmpty.first(where: { $0.player == preferredPlayer }) ?? nonEmpty.first {
+            return .success(paused)
+        }
+
+        if let permError {
+            return .failure(.permissionDenied(permError))
+        }
+
+        if let runningIdle = candidates.first(where: { $0.isRunning }) {
+            return .success(runningIdle)
+        }
+
+        return .success(.idle)
+    }
+
+    private nonisolated static func querySingleApp(
+        source: String,
+        player: MediaPlayerSource
+    ) -> Result<TrackInfo, MusicScriptError> {
         var errorDict: NSDictionary?
-        guard let script = NSAppleScript(source: appleScriptSource) else {
+        guard let script = NSAppleScript(source: source) else {
             return .failure(.scriptError("无法创建 AppleScript"))
         }
         let descriptor = script.executeAndReturnError(&errorDict)
@@ -254,12 +366,11 @@ final class MusicMonitor: ObservableObject {
             let code = errorDict[NSAppleScript.errorNumber] as? Int ?? 0
             let message = errorDict[NSAppleScript.errorMessage] as? String ?? "AppleScript 错误"
             if code == -1743 {
-                return .failure(.permissionDenied("请在「系统设置 → 隐私与安全性 → 自动化」中允许本应用控制「音乐」"))
+                return .failure(.permissionDenied("请在「系统设置 → 隐私与安全性 → 自动化」中允许本应用控制「\(player.rawValue)」"))
             }
             return .failure(.scriptError("\(code): \(message)"))
         }
 
-        // AppleScript lists are 1-indexed
         let state = descriptor.atIndex(1)?.stringValue ?? "not_running"
         if state == "not_running" {
             return .success(.idle)
@@ -273,7 +384,9 @@ final class MusicMonitor: ObservableObject {
                 position: 0,
                 isPlaying: false,
                 isRunning: true,
-                embeddedLyrics: ""
+                embeddedLyrics: "",
+                player: player,
+                artworkURL: ""
             ))
         }
 
@@ -283,6 +396,7 @@ final class MusicMonitor: ObservableObject {
         let duration = descriptor.atIndex(5)?.doubleValue ?? 0
         let position = descriptor.atIndex(6)?.doubleValue ?? 0
         let embedded = descriptor.atIndex(7)?.stringValue ?? ""
+        let artURL = descriptor.atIndex(8)?.stringValue ?? ""
 
         return .success(TrackInfo(
             name: name,
@@ -292,7 +406,9 @@ final class MusicMonitor: ObservableObject {
             position: position,
             isPlaying: state == "playing",
             isRunning: true,
-            embeddedLyrics: embedded
+            embeddedLyrics: embedded,
+            player: player,
+            artworkURL: artURL
         ))
     }
 
@@ -301,42 +417,55 @@ final class MusicMonitor: ObservableObject {
         let targetKey = track.trackKey
 
         artworkTask = Task { [weak self] in
-            // 1. Try local Apple Music artwork raw data via AppleScript
-            let embeddedImage: NSImage? = await withCheckedContinuation { continuation in
-                self?.scriptQueue.async {
-                    let source = """
-                    if application "Music" is running then
-                        tell application "Music"
-                            if (count of artworks of current track) > 0 then
-                                return raw data of artwork 1 of current track
-                            end if
-                        end tell
-                    end if
-                    """
-                    var errorDict: NSDictionary?
-                    var img: NSImage?
-                    if let script = NSAppleScript(source: source) {
-                        let desc = script.executeAndReturnError(&errorDict)
-                        if errorDict == nil {
-                            let data = desc.data
-                            if !data.isEmpty {
-                                img = NSImage(data: data)
+            // 1. Direct artwork URL (Spotify provides HTTPS artwork URL directly)
+            if !track.artworkURL.isEmpty, let directURL = URL(string: track.artworkURL) {
+                if let (data, _) = try? await URLSession.shared.data(from: directURL),
+                   !Task.isCancelled,
+                   self?.loadedArtworkTrackKey == targetKey,
+                   let img = NSImage(data: data) {
+                    self?.artworkImage = img
+                    return
+                }
+            }
+
+            // 2. Local Apple Music artwork raw data via AppleScript
+            if track.player == .appleMusic {
+                let embeddedImage: NSImage? = await withCheckedContinuation { continuation in
+                    self?.scriptQueue.async {
+                        let source = """
+                        if application "Music" is running then
+                            tell application "Music"
+                                if (count of artworks of current track) > 0 then
+                                    return raw data of artwork 1 of current track
+                                end if
+                            end tell
+                        end if
+                        """
+                        var errorDict: NSDictionary?
+                        var img: NSImage?
+                        if let script = NSAppleScript(source: source) {
+                            let desc = script.executeAndReturnError(&errorDict)
+                            if errorDict == nil {
+                                let data = desc.data
+                                if !data.isEmpty {
+                                    img = NSImage(data: data)
+                                }
                             }
                         }
+                        continuation.resume(returning: img)
                     }
-                    continuation.resume(returning: img)
+                }
+
+                if Task.isCancelled { return }
+                if let embeddedImage {
+                    if self?.loadedArtworkTrackKey == targetKey {
+                        self?.artworkImage = embeddedImage
+                    }
+                    return
                 }
             }
 
-            if Task.isCancelled { return }
-            if let embeddedImage {
-                if self?.loadedArtworkTrackKey == targetKey {
-                    self?.artworkImage = embeddedImage
-                }
-                return
-            }
-
-            // 2. Fallback to iTunes Search API
+            // 3. Fallback to iTunes Search API
             let query = "\(LRCParser.normalizeQuery(track.name)) \(LRCParser.normalizeQuery(track.artist))"
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty,

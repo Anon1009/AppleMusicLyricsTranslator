@@ -3,6 +3,10 @@
 .swiftpm/
 src/.build/
 src/.swiftpm/
+src/windows/bin/
+src/windows/obj/
+src/windows/publish/
+publish-win-x64/
 dist/
 *.zip
 *.xcuserstate

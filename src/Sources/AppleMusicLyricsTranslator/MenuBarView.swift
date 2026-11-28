@@ -10,7 +10,7 @@ struct MenuBarView: View {
             // Current Track Header
             VStack(alignment: .leading, spacing: 3) {
                 if coordinator.track.isEmpty {
-                    Text("Apple Music 未播放")
+                    Text("Apple Music / Spotify 未播放")
                         .font(.headline)
                     Text("播放外语歌曲时将自动匹配并翻译歌词")
                         .font(.caption)
@@ -19,7 +19,8 @@ struct MenuBarView: View {
                     Text(coordinator.track.name)
                         .font(.headline)
                         .lineLimit(1)
-                    Text("\(coordinator.track.artist) · \(coordinator.track.album)")
+                    let playerTag = coordinator.track.player == .none ? "" : "[\(coordinator.track.player.rawValue)] "
+                    Text("\(playerTag)\(coordinator.track.artist) · \(coordinator.track.album)")
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .lineLimit(1)

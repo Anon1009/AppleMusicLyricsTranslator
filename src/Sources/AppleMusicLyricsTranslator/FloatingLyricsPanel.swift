@@ -686,7 +686,7 @@ struct FloatingLyricsOverlayView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
         case .waitingForMusic:
-            Text("等待 Apple Music 播放歌曲…")
+            Text("等待 Apple Music / Spotify 播放歌曲…")
                 .font(.system(size: CGFloat(settings.fontSize), weight: .semibold))
                 .foregroundColor(.white.opacity(0.65))
                 .frame(maxWidth: .infinity, alignment: .leading)

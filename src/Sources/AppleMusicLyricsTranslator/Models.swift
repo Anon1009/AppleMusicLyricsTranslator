@@ -1,6 +1,12 @@
 import Foundation
 import SwiftUI
 
+enum MediaPlayerSource: String, Equatable {
+    case none = ""
+    case appleMusic = "Apple Music"
+    case spotify = "Spotify"
+}
+
 struct TrackInfo: Equatable {
     let name: String
     let artist: String
@@ -10,6 +16,8 @@ struct TrackInfo: Equatable {
     let isPlaying: Bool
     let isRunning: Bool
     let embeddedLyrics: String
+    let player: MediaPlayerSource
+    let artworkURL: String
 
     var trackKey: String {
         "\(artist.lowercased().trimmingCharacters(in: .whitespacesAndNewlines))||\(name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines))"
@@ -27,7 +35,9 @@ struct TrackInfo: Equatable {
         position: 0,
         isPlaying: false,
         isRunning: false,
-        embeddedLyrics: ""
+        embeddedLyrics: "",
+        player: .none,
+        artworkURL: ""
     )
 }
 
