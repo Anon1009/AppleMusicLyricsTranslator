@@ -29,8 +29,8 @@ public sealed class LyricsCoordinator
     public bool HasManualOverride { get; private set; }
     public double TimeOffset { get; private set; }
     public LyricsStatusKind StatusKind { get; private set; } = LyricsStatusKind.WaitingForMusic;
-    public string StatusMessage { get; private set; } = "等待 Apple Music / Spotify 播放歌曲…";
-    public string BadgeText { get; private set; } = "等待 Apple Music / Spotify 播放";
+    public string StatusMessage { get; private set; } = "等待 Apple Music / Spotify / 网易云 / QQ 音乐播放…";
+    public string BadgeText { get; private set; } = "等待音乐播放";
 
     public event Action? StateChanged;
 

@@ -27,7 +27,7 @@ AppleMusicLyricsTranslator/
 ### Windows（Windows 10 19041+ / Windows 11 x64）
 1. 前往 [Releases](../../releases) 下载 `AppleMusicLyricsTranslator-Windows-x64-v1.2.0.zip` 解压，里面仅包含单个独立的 `AppleMusicLyricsTranslator.exe`（无需额外安装 .NET 运行时）。
 2. 双击运行后，右键右下角系统托盘图标 → **设置 / 搜词…** 配置翻译引擎即可。
-   - 通过 Windows 系统媒体控制（SMTC）原生兼容 **Apple Music** 与 **Spotify**（也可在设置中切换兼容所有 Windows 系统媒体播放器）。
+   - 通过 Windows 系统媒体控制（SMTC）默认白名单兼容 **Apple Music**、**Spotify**、**网易云音乐** 与 **QQ 音乐**（也可在设置中切换兼容所有 Windows 系统媒体播放器）。
    - 全局快捷键为 `Ctrl+Shift+L`（显隐浮窗）与 `Ctrl+Shift+K`（切换鼠标穿透），四边/四角支持 Windows 原生缩放光标。
 
 ## 核心特性

@@ -51,7 +51,7 @@ public partial class SettingsWindow : Window
 
         PlayerFilterCombo.ItemsSource = new[]
         {
-            new ComboOption<PlayerFilterMode>(PlayerFilterMode.AppleMusicAndSpotify, "仅 Apple Music 与 Spotify（推荐）"),
+            new ComboOption<PlayerFilterMode>(PlayerFilterMode.AppleMusicAndSpotify, "音乐客户端白名单（Apple Music / Spotify / 网易云 / QQ 音乐）"),
             new ComboOption<PlayerFilterMode>(PlayerFilterMode.AllSystemPlayers, "所有 Windows 系统媒体播放器")
         };
 

@@ -43,7 +43,7 @@ public sealed class TrayIconManager : IDisposable
         menu.Items.Clear();
 
         string headerText = _coordinator.Track.IsEmpty
-            ? "未在播放（支持 Apple Music / Spotify）"
+            ? "未在播放（支持 Apple Music / Spotify / 网易云 / QQ 音乐）"
             : $"{_coordinator.Track.Name} — {_coordinator.Track.Artist}";
         if (headerText.Length > 48) headerText = headerText[..48] + "…";
 

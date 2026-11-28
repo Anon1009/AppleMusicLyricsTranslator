@@ -135,10 +135,10 @@ public sealed class MediaMonitor : IDisposable
             var timeline = session.GetTimelineProperties();
 
             var title = mediaProps?.Title?.Trim() ?? "";
-            var artist = CleanArtist(mediaProps?.Artist ?? "");
+            string sourceId = session.SourceAppUserModelId ?? "";
+            var artist = CleanArtist(mediaProps?.Artist ?? "", sourceId);
             var album = mediaProps?.AlbumTitle?.Trim() ?? "";
             bool isPlaying = playback?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
-            string sourceId = session.SourceAppUserModelId ?? "";
             string playerName = FriendlyPlayerName(sourceId);
 
             double duration = timeline is not null && timeline.EndTime > TimeSpan.Zero
@@ -397,17 +397,17 @@ public sealed class MediaMonitor : IDisposable
         var list = new List<GlobalSystemMediaTransportControlsSession>();
         foreach (var s in sessions)
         {
-            if (filter == PlayerFilterMode.AllSystemPlayers || IsAppleMusicOrSpotify(s.SourceAppUserModelId))
+            if (filter == PlayerFilterMode.AllSystemPlayers || IsSupportedMusicPlayer(s.SourceAppUserModelId))
             {
                 list.Add(s);
             }
         }
         if (list.Count == 0) return null;
 
-        // 1. Prefer actively playing session (Apple Music / Spotify prioritized first)
+        // 1. Prefer actively playing session (whitelisted music players prioritized first)
         var playing = list
             .Where(s => s.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
-            .OrderByDescending(s => IsAppleMusicOrSpotify(s.SourceAppUserModelId))
+            .OrderByDescending(s => IsSupportedMusicPlayer(s.SourceAppUserModelId))
             .FirstOrDefault();
         if (playing is not null) return playing;
 
@@ -420,12 +420,16 @@ public sealed class MediaMonitor : IDisposable
         return list[0];
     }
 
-    private static bool IsAppleMusicOrSpotify(string? appId)
+    private static bool IsSupportedMusicPlayer(string? appId)
     {
         if (string.IsNullOrWhiteSpace(appId)) return false;
         return appId.Contains("AppleMusic", StringComparison.OrdinalIgnoreCase)
             || appId.Contains("iTunes", StringComparison.OrdinalIgnoreCase)
-            || appId.Contains("Spotify", StringComparison.OrdinalIgnoreCase);
+            || appId.Contains("Spotify", StringComparison.OrdinalIgnoreCase)
+            || appId.Contains("cloudmusic", StringComparison.OrdinalIgnoreCase)
+            || appId.Contains("NetEase", StringComparison.OrdinalIgnoreCase)
+            || appId.Contains("1F8B0F94.122165AE053F", StringComparison.OrdinalIgnoreCase)
+            || appId.Contains("QQMusic", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string FriendlyPlayerName(string appId)
@@ -433,22 +437,29 @@ public sealed class MediaMonitor : IDisposable
         if (appId.Contains("AppleMusic", StringComparison.OrdinalIgnoreCase)) return "Apple Music";
         if (appId.Contains("iTunes", StringComparison.OrdinalIgnoreCase)) return "iTunes";
         if (appId.Contains("Spotify", StringComparison.OrdinalIgnoreCase)) return "Spotify";
+        if (appId.Contains("cloudmusic", StringComparison.OrdinalIgnoreCase)
+            || appId.Contains("NetEase", StringComparison.OrdinalIgnoreCase)
+            || appId.Contains("1F8B0F94.122165AE053F", StringComparison.OrdinalIgnoreCase))
+            return "网易云音乐";
+        if (appId.Contains("QQMusic", StringComparison.OrdinalIgnoreCase)) return "QQ 音乐";
         if (string.IsNullOrWhiteSpace(appId)) return "媒体播放器";
         var idx = appId.IndexOf('!');
         return idx > 0 ? appId[..idx] : appId;
     }
 
-    private static string CleanArtist(string rawArtist)
+    private static string CleanArtist(string rawArtist, string sourceAppId)
     {
-        // Windows Apple Music SMTC sometimes formats artist as "Artist — Album"
         var trimmed = rawArtist.Trim();
-        int sepIdx = trimmed.IndexOf(" — ", StringComparison.Ordinal);
-        if (sepIdx > 0) return trimmed[..sepIdx].Trim();
-        sepIdx = trimmed.IndexOf(" - ", StringComparison.Ordinal);
-        if (sepIdx > 0 && trimmed.Length > sepIdx + 3)
+        // Windows Apple Music UWP SMTC often formats Artist as "Artist — Album"
+        if (sourceAppId.Contains("AppleMusic", StringComparison.OrdinalIgnoreCase))
         {
-            // Only split if it looks like "Artist - Album" from UWP Apple Music
-            return trimmed[..sepIdx].Trim();
+            int sepIdx = trimmed.IndexOf(" — ", StringComparison.Ordinal);
+            if (sepIdx > 0) return trimmed[..sepIdx].Trim();
+            sepIdx = trimmed.IndexOf(" - ", StringComparison.Ordinal);
+            if (sepIdx > 0 && trimmed.Length > sepIdx + 3)
+            {
+                return trimmed[..sepIdx].Trim();
+            }
         }
         return trimmed;
     }

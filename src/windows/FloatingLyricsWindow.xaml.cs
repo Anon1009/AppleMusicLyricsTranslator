@@ -402,7 +402,7 @@ public partial class FloatingLyricsWindow : Window
                 LyricsViewport.OpacityMask = null;
                 LyricsStackPanel.Children.Add(new TextBlock
                 {
-                    Text = "等待 Apple Music / Spotify 播放歌曲…",
+                    Text = "等待 Apple Music / Spotify / 网易云 / QQ 音乐播放…",
                     FontSize = _settings.FontSize,
                     FontWeight = FontWeights.SemiBold,
                     Foreground = new SolidColorBrush(Color.FromArgb(168, 255, 255, 255)),
