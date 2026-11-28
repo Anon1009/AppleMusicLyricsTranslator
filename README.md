@@ -1,6 +1,8 @@
 # Apple Music & Spotify 多语种歌词自动翻译浮窗
 
-> **运行平台说明：支持 macOS（13.0+ 原生 Swift 版）与 Windows 10/11（原生 WPF 单文件版），同时兼容 Apple Music 与 Spotify 桌面客户端。**
+> **平台与播放器支持说明：**
+> - **macOS（13.0+ 原生 Swift 版）**：仅支持 **Apple Music** 与 **Spotify** 桌面端。
+> - **Windows（Windows 10/11 原生 WPF 单文件版）**：默认白名单支持 **Apple Music、Spotify、网易云音乐与 QQ 音乐**（可在设置中切换兼容全部 Windows 系统媒体播放器）。
 
 一款轻量、简洁的桌面悬浮歌词伴侣应用：自动读取 **Apple Music** 与 **Spotify** 当前播放曲目与实时进度，**支持自动匹配与手动搜索网易云音乐 / LRCLIB 歌词**，支持**直接读取网易云自带中文译文**或**接入大语言模型 API** 将日语、英语、韩语等多语种外语歌词实时翻译为简体中文（日语支持假名注音 / 罗马音）。
 
@@ -18,7 +20,7 @@ AppleMusicLyricsTranslator/
 
 ## 快速下载与使用
 
-### macOS（Apple Silicon / macOS 13.0+）
+### macOS（Apple Silicon / macOS 13.0+，仅支持 Apple Music 与 Spotify）
 1. 前往 [Releases](../../releases) 下载 `AppleMusicLyricsTranslator-macOS-v1.2.0.zip` 解压（或点击 `Code → Download ZIP` 解压，根目录直接可见 `AppleMusicLyricsTranslator.app`）。
 2. 将 `AppleMusicLyricsTranslator.app` 拖入「应用程序」文件夹后双击打开。
    - 若系统提示“无法验证开发者”（未签名公证），请右键应用 →「打开」，或在 `系统设置 → 隐私与安全性` 点击「仍要打开」。
