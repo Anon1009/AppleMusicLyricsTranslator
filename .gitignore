@@ -1,5 +1,8 @@
 .DS_Store
 .build/
 .swiftpm/
+src/.build/
+src/.swiftpm/
 dist/
+*.zip
 *.xcuserstate

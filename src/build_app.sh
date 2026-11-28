@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$ROOT_DIR"
+SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$SRC_DIR/.." && pwd)"
+cd "$SRC_DIR"
 
 APP_NAME="AppleMusicLyricsTranslator"
 BUNDLE_ID="com.local.AppleMusicLyricsTranslator"
-DIST_DIR="$ROOT_DIR/dist"
-APP_DIR="$DIST_DIR/${APP_NAME}.app"
+APP_DIR="$ROOT_DIR/${APP_NAME}.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
-echo "[1/3] Building release binary with Swift..."
+echo "[1/4] Building release binary with Swift..."
 swift build -c release
 
 BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
@@ -21,16 +21,16 @@ if [[ ! -f "$BIN_PATH" ]]; then
   exit 1
 fi
 
-echo "[2/4] Generating AppIcon.icns..."
-ICON_CACHE_DIR="$ROOT_DIR/Resources"
+echo "[2/4] Checking AppIcon.icns..."
+ICON_CACHE_DIR="$SRC_DIR/Resources"
 ICON_ICNS="$ICON_CACHE_DIR/AppIcon.icns"
 if [[ ! -f "$ICON_ICNS" ]]; then
   mkdir -p "$ICON_CACHE_DIR"
-  TMP_ICONSET="$ROOT_DIR/.build/AppIcon.iconset"
-  TMP_PNG="$ROOT_DIR/.build/AppIcon.png"
+  TMP_ICONSET="$SRC_DIR/.build/AppIcon.iconset"
+  TMP_PNG="$SRC_DIR/.build/AppIcon.png"
   rm -rf "$TMP_ICONSET"
   mkdir -p "$TMP_ICONSET"
-  swift "$ROOT_DIR/generate_icon.swift" "$TMP_PNG"
+  swift "$SRC_DIR/generate_icon.swift" "$TMP_PNG" "$ICON_CACHE_DIR/AppIconSource.jpg"
   sips -z 16 16     "$TMP_PNG" --out "$TMP_ICONSET/icon_16x16.png"      >/dev/null
   sips -z 32 32     "$TMP_PNG" --out "$TMP_ICONSET/icon_16x16@2x.png"   >/dev/null
   sips -z 32 32     "$TMP_PNG" --out "$TMP_ICONSET/icon_32x32.png"      >/dev/null
@@ -84,7 +84,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "[4/4] Signing bundle (ad-hoc)..."
+echo "[4/4] Cleaning extended attributes & signing bundle (ad-hoc)..."
+xattr -cr "$APP_DIR" 2>/dev/null || true
 codesign --force --deep --sign - "$APP_DIR"
 touch "$APP_DIR"
 
