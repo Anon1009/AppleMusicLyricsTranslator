@@ -40,6 +40,22 @@ struct LyricLine: Identifiable, Codable, Equatable {
     var translation: String?
 }
 
+enum SongLanguage: String, Codable, Equatable {
+    case japanese = "日语"
+    case chinese = "中文"
+    case korean = "韩语"
+    case english = "英语"
+    case other = "外语"
+
+    var needsTranslation: Bool {
+        self != .chinese
+    }
+
+    var isJapanese: Bool {
+        self == .japanese
+    }
+}
+
 enum LyricsSource: String, Codable {
     case embedded = "Apple Music 内嵌"
     case lrclib = "LRCLIB"
@@ -53,8 +69,56 @@ struct CachedTrackLyrics: Codable {
     let source: LyricsSource
     let isSynced: Bool
     let isJapanese: Bool
+    let language: SongLanguage
     let lines: [LyricLine]
     let updatedAt: Date
+
+    init(
+        trackKey: String,
+        rawLyricsHash: String,
+        source: LyricsSource,
+        isSynced: Bool,
+        language: SongLanguage,
+        lines: [LyricLine],
+        updatedAt: Date
+    ) {
+        self.trackKey = trackKey
+        self.rawLyricsHash = rawLyricsHash
+        self.source = source
+        self.isSynced = isSynced
+        self.isJapanese = language.isJapanese
+        self.language = language
+        self.lines = lines
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case trackKey, rawLyricsHash, source, isSynced, isJapanese, language, lines, updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        trackKey = try c.decode(String.self, forKey: .trackKey)
+        rawLyricsHash = try c.decode(String.self, forKey: .rawLyricsHash)
+        source = try c.decode(LyricsSource.self, forKey: .source)
+        isSynced = try c.decode(Bool.self, forKey: .isSynced)
+        isJapanese = try c.decodeIfPresent(Bool.self, forKey: .isJapanese) ?? false
+        if let decodedLang = try c.decodeIfPresent(SongLanguage.self, forKey: .language) {
+            language = decodedLang
+        } else {
+            language = isJapanese ? .japanese : .other
+        }
+        lines = try c.decode([LyricLine].self, forKey: .lines)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+    }
+}
+
+struct TrackPreferences: Codable, Equatable {
+    var timeOffset: TimeInterval = 0.0
+    var manualRawLyrics: String?
+    var manualTranslatedLyrics: String?
+    var manualRomajiLyrics: String?
+    var manualSource: LyricsSource?
 }
 
 enum LyricsStatus: Equatable {
@@ -62,7 +126,7 @@ enum LyricsStatus: Equatable {
     case waitingForMusic
     case fetchingLyrics
     case translating(progress: String)
-    case ready(source: LyricsSource, isSynced: Bool, isJapanese: Bool)
+    case ready(source: LyricsSource, isSynced: Bool, language: SongLanguage, builtInTranslation: Bool)
     case notFound(String)
     case permissionDenied(String)
     case error(String)
@@ -73,10 +137,17 @@ enum LyricsStatus: Equatable {
         case .waitingForMusic: return "等待 Apple Music 播放"
         case .fetchingLyrics: return "正在匹配歌词…"
         case .translating(let progress): return progress
-        case .ready(let source, let isSynced, let isJapanese):
+        case .ready(let source, let isSynced, let language, let builtInTranslation):
             let syncTag = isSynced ? "同步" : "纯文本"
-            let langTag = isJapanese ? "日语翻译" : "非日语原文"
-            return "\(source.rawValue) · \(syncTag) · \(langTag)"
+            let transTag: String
+            if !language.needsTranslation {
+                transTag = "\(language.rawValue)原文"
+            } else if builtInTranslation {
+                transTag = "\(language.rawValue)·自带译文"
+            } else {
+                transTag = "\(language.rawValue)·AI 翻译"
+            }
+            return "\(source.rawValue) · \(syncTag) · \(transTag)"
         case .notFound(let msg): return msg
         case .permissionDenied: return "需要自动化权限"
         case .error(let msg): return "错误: \(msg)"
@@ -137,10 +208,17 @@ enum ReadingMode: String, CaseIterable, Identifiable, Codable {
     var id: String { rawValue }
 }
 
-enum DisplayLineMode: String, CaseIterable, Identifiable, Codable {
-    case currentAndNext = "双行（当前 + 下句）"
-    case threeLines = "三行（上句 + 当前 + 下句）"
-    case singleLine = "单行精简"
+enum TranslationLanguageScope: String, CaseIterable, Identifiable, Codable {
+    case allForeign = "所有外语歌曲（跳过中文）"
+    case japaneseOnly = "仅日语歌曲"
+    case manualOnly = "仅手动触发 AI 翻译"
+
+    var id: String { rawValue }
+}
+
+enum PreferredLyricsSource: String, CaseIterable, Identifiable, Codable {
+    case neteaseFirst = "网易云音乐优先（中日韩推荐）"
+    case lrclibFirst = "LRCLIB 优先（欧美推荐）"
 
     var id: String { rawValue }
 }
@@ -149,21 +227,46 @@ enum DisplayLineMode: String, CaseIterable, Identifiable, Codable {
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
+    private var lastSavedAPIKey: String = ""
+
     @AppStorage("providerPreset") var providerPresetRaw: String = LLMProviderPreset.gemini.rawValue
     @AppStorage("apiBaseURL") var apiBaseURL: String = LLMProviderPreset.gemini.defaultBaseURL
     @AppStorage("modelName") var modelName: String = LLMProviderPreset.gemini.defaultModel
-    @AppStorage("apiKey") var apiKey: String = ""
+
+    @Published var apiKey: String = "" {
+        didSet {
+            guard apiKey != lastSavedAPIKey else { return }
+            lastSavedAPIKey = apiKey
+            _ = CredentialsStore.saveAPIKey(apiKey)
+        }
+    }
 
     @AppStorage("readingMode") var readingModeRaw: String = ReadingMode.kana.rawValue
-    @AppStorage("displayLineMode") var displayLineModeRaw: String = DisplayLineMode.currentAndNext.rawValue
+    @AppStorage("translationScope") var translationScopeRaw: String = TranslationLanguageScope.allForeign.rawValue
+    @AppStorage("preferredLyricsSource") var preferredLyricsSourceRaw: String = PreferredLyricsSource.neteaseFirst.rawValue
+    @AppStorage("preferBuiltInTranslation") var preferBuiltInTranslation: Bool = true
     @AppStorage("showTranslation") var showTranslation: Bool = true
-    @AppStorage("onlyTranslateJapanese") var onlyTranslateJapanese: Bool = true
     @AppStorage("showFloatingWindow") var showFloatingWindow: Bool = true
     @AppStorage("clickThroughLocked") var clickThroughLocked: Bool = false
+    @AppStorage("autoHideWhenPaused") var autoHideWhenPaused: Bool = false
+    @AppStorage("enableGlobalHotkeys") var enableGlobalHotkeys: Bool = true
 
     @AppStorage("fontSize") var fontSize: Double = 18.0
     @AppStorage("backgroundOpacity") var backgroundOpacity: Double = 0.72
-    @AppStorage("panelWidth") var panelWidth: Double = 620.0
+
+    private init() {
+        // Migrate legacy API key from UserDefaults (v1.0.0) into owner-only (0600) credentials file
+        let defaults = UserDefaults.standard
+        if let legacyKey = defaults.string(forKey: "apiKey"), !legacyKey.isEmpty {
+            _ = CredentialsStore.saveAPIKey(legacyKey)
+            defaults.removeObject(forKey: "apiKey")
+            self.lastSavedAPIKey = legacyKey
+            self.apiKey = legacyKey
+        } else if let storedKey = CredentialsStore.loadAPIKey() {
+            self.lastSavedAPIKey = storedKey
+            self.apiKey = storedKey
+        }
+    }
 
     var providerPreset: LLMProviderPreset {
         get { LLMProviderPreset(rawValue: providerPresetRaw) ?? .gemini }
@@ -181,10 +284,18 @@ final class AppSettings: ObservableObject {
         }
     }
 
-    var displayLineMode: DisplayLineMode {
-        get { DisplayLineMode(rawValue: displayLineModeRaw) ?? .currentAndNext }
+    var translationScope: TranslationLanguageScope {
+        get { TranslationLanguageScope(rawValue: translationScopeRaw) ?? .allForeign }
         set {
-            displayLineModeRaw = newValue.rawValue
+            translationScopeRaw = newValue.rawValue
+            objectWillChange.send()
+        }
+    }
+
+    var preferredLyricsSource: PreferredLyricsSource {
+        get { PreferredLyricsSource(rawValue: preferredLyricsSourceRaw) ?? .neteaseFirst }
+        set {
+            preferredLyricsSourceRaw = newValue.rawValue
             objectWillChange.send()
         }
     }

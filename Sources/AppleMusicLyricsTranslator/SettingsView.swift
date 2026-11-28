@@ -33,7 +33,7 @@ struct SettingsView: View {
                 .tag(2)
         }
         .padding(18)
-        .frame(width: 540, height: 430)
+        .frame(width: 560, height: 470)
         .onAppear {
             refreshCacheStats()
             if vm.searchQuery.isEmpty && !coordinator.track.isEmpty {
@@ -58,7 +58,7 @@ struct SettingsView: View {
                 TextField("Model 名称", text: $settings.modelName)
 
                 if settings.providerPreset.requiresAPIKey {
-                    SecureField("API Key", text: $settings.apiKey)
+                    SecureField("API Key（仅当前用户可读本地保存）", text: $settings.apiKey)
                 }
 
                 HStack {
@@ -82,8 +82,27 @@ struct SettingsView: View {
                 }
             }
 
-            Section("翻译策略与缓存") {
-                Toggle("仅自动翻译日语歌曲（检测到假名时触发）", isOn: $settings.onlyTranslateJapanese)
+            Section("歌词源与翻译策略") {
+                Picker("首选歌词源", selection: Binding(
+                    get: { settings.preferredLyricsSource },
+                    set: { settings.preferredLyricsSource = $0 }
+                )) {
+                    ForEach(PreferredLyricsSource.allCases) { source in
+                        Text(source.rawValue).tag(source)
+                    }
+                }
+
+                Toggle("优先使用网易云自带译文（缺失时再调用 AI）", isOn: $settings.preferBuiltInTranslation)
+
+                Picker("自动翻译范围", selection: Binding(
+                    get: { settings.translationScope },
+                    set: { settings.translationScope = $0 }
+                )) {
+                    ForEach(TranslationLanguageScope.allCases) { scope in
+                        Text(scope.rawValue).tag(scope)
+                    }
+                }
+
                 HStack {
                     Text("本地歌词缓存：\(vm.cacheSummary)")
                         .font(.caption)
@@ -103,9 +122,11 @@ struct SettingsView: View {
 
     private var displayTab: some View {
         Form {
-            Section("显示内容") {
+            Section("显示与交互") {
                 Toggle("显示桌面悬浮歌词", isOn: $settings.showFloatingWindow)
+                Toggle("暂停或退出音乐 5 秒后自动隐藏", isOn: $settings.autoHideWhenPaused)
                 Toggle("锁定浮窗（鼠标点击穿透）", isOn: $settings.clickThroughLocked)
+                Toggle("启用全局快捷键（⌘⇧L 显隐 / ⌘⇧K 切换穿透）", isOn: $settings.enableGlobalHotkeys)
                 Toggle("显示中文翻译", isOn: $settings.showTranslation)
 
                 Picker("注音模式", selection: Binding(
@@ -116,30 +137,20 @@ struct SettingsView: View {
                         Text(mode.rawValue).tag(mode)
                     }
                 }
-
-                Picker("歌词行数", selection: Binding(
-                    get: { settings.displayLineMode },
-                    set: { settings.displayLineMode = $0 }
-                )) {
-                    ForEach(DisplayLineMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
             }
 
-            Section("尺寸与样式") {
+            Section("字体与背景") {
                 HStack {
                     Text("字体大小：\(Int(settings.fontSize)) pt")
                     Slider(value: $settings.fontSize, in: 13...30, step: 1)
                 }
                 HStack {
-                    Text("背景透明度：\(Int(settings.backgroundOpacity * 100))%")
+                    Text("背景不透明度：\(Int(settings.backgroundOpacity * 100))%")
                     Slider(value: $settings.backgroundOpacity, in: 0.2...0.95, step: 0.05)
                 }
-                HStack {
-                    Text("浮窗宽度：\(Int(settings.panelWidth)) px")
-                    Slider(value: $settings.panelWidth, in: 400...960, step: 20)
-                }
+                Text("提示：直接拖拽浮窗任意位置可移动，拖拽四边或四角可自由调整尺寸并自动适配歌词行数；点击某句歌词可直接跳转播放进度。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -154,10 +165,17 @@ struct SettingsView: View {
                     performManualSearch()
                 }
                 .disabled(vm.isSearching || vm.searchQuery.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                if coordinator.hasManualOverride {
+                    Button("恢复自动匹配") {
+                        coordinator.clearManualLyricsOverride()
+                    }
+                    .controlSize(.small)
+                }
             }
 
             if vm.isSearching {
-                ProgressView("正在检索 LRCLIB 与网易云歌词…")
+                ProgressView("正在检索网易云音乐与 LRCLIB 歌词…")
                     .controlSize(.small)
             }
 
@@ -167,22 +185,28 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("\(item.title) — \(item.artist)")
                                 .font(.system(size: 12, weight: .semibold))
-                            Text("\(item.source.rawValue) · \(item.isSynced ? "时间轴" : "纯文本") · \(item.album)")
+                            let transBadge = item.hasBuiltInTranslation ? " · 自带译文" : ""
+                            Text("\(item.source.rawValue) · \(item.isSynced ? "时间轴" : "纯文本")\(transBadge) · \(item.album)")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                         }
                         Spacer()
                         Button("使用此歌词") {
-                            coordinator.applyManualLyrics(rawText: item.rawText, source: item.source)
+                            coordinator.applyManualLyrics(
+                                rawText: item.rawText,
+                                translatedRawText: item.translatedRawText,
+                                romajiRawText: item.romajiRawText,
+                                source: item.source
+                            )
                         }
                         .controlSize(.small)
                     }
                 }
-                .frame(height: 150)
+                .frame(height: 165)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
-            Text("或直接粘贴 LRC / 文本歌词到下方并应用到当前曲目：")
+            Text("或直接粘贴 LRC / 文本歌词到下方并应用到当前曲目（会自动记住该曲目的自定义歌词）：")
                 .font(.caption)
                 .foregroundColor(.secondary)
 

@@ -10,6 +10,7 @@ final class MusicMonitor: ObservableObject {
 
     private let scriptQueue = DispatchQueue(label: "com.applemusic.lyrics.applescript", qos: .userInitiated)
     private var pollTimer: Timer?
+    private var currentPollInterval: TimeInterval = 0
     private var interpolationTimer: Timer?
     private var distributedObserver: NSObjectProtocol?
     private var lastSyncDate: Date = Date()
@@ -69,11 +70,7 @@ final class MusicMonitor: ObservableObject {
             }
         }
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.refreshNow()
-            }
-        }
+        schedulePollTimer(interval: 1.0)
 
         interpolationTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -91,8 +88,20 @@ final class MusicMonitor: ObservableObject {
         }
         pollTimer?.invalidate()
         pollTimer = nil
+        currentPollInterval = 0
         interpolationTimer?.invalidate()
         interpolationTimer = nil
+    }
+
+    private func schedulePollTimer(interval: TimeInterval) {
+        guard abs(interval - currentPollInterval) > 0.05 else { return }
+        pollTimer?.invalidate()
+        currentPollInterval = interval
+        pollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshNow()
+            }
+        }
     }
 
     func refreshNow() {
@@ -112,6 +121,32 @@ final class MusicMonitor: ObservableObject {
     func openAutomationSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    func seek(to position: TimeInterval) {
+        let clamped = max(0, currentTrack.duration > 0 ? min(position, currentTrack.duration) : position)
+        // Optimistic immediate UI update
+        lastSyncedPosition = clamped
+        lastSyncDate = Date()
+        interpolatedPosition = clamped
+
+        let formatted = String(format: "%.2f", clamped)
+        let source = """
+        if application "Music" is running then
+            tell application "Music"
+                set player position to \(formatted)
+            end tell
+        end if
+        """
+        scriptQueue.async { [weak self] in
+            var errorDict: NSDictionary?
+            if let script = NSAppleScript(source: source) {
+                _ = script.executeAndReturnError(&errorDict)
+            }
+            Task { @MainActor [weak self] in
+                self?.refreshNow()
+            }
         }
     }
 
@@ -166,6 +201,15 @@ final class MusicMonitor: ObservableObject {
                 currentTrack = track
             }
 
+            // Dynamic power-saving polling frequency
+            if track.isPlaying {
+                schedulePollTimer(interval: 0.8)
+            } else if track.isRunning {
+                schedulePollTimer(interval: 3.0)
+            } else {
+                schedulePollTimer(interval: 4.5)
+            }
+
             let now = Date()
             let drift = abs(track.position - interpolatedPosition)
             if trackChanged || !track.isPlaying || drift > 0.35 {
@@ -188,6 +232,7 @@ final class MusicMonitor: ObservableObject {
             switch error {
             case .permissionDenied(let msg):
                 permissionErrorMessage = msg
+                schedulePollTimer(interval: 4.0)
             case .scriptError:
                 break
             }
@@ -254,7 +299,6 @@ final class MusicMonitor: ObservableObject {
     private func loadArtwork(for track: TrackInfo) {
         artworkTask?.cancel()
         let targetKey = track.trackKey
-        artworkImage = nil
 
         artworkTask = Task { [weak self] in
             // 1. Try local Apple Music artwork raw data via AppleScript
@@ -286,7 +330,9 @@ final class MusicMonitor: ObservableObject {
 
             if Task.isCancelled { return }
             if let embeddedImage {
-                self?.artworkImage = embeddedImage
+                if self?.loadedArtworkTrackKey == targetKey {
+                    self?.artworkImage = embeddedImage
+                }
                 return
             }
 
@@ -295,6 +341,9 @@ final class MusicMonitor: ObservableObject {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty,
                   var comps = URLComponents(string: "https://itunes.apple.com/search") else {
+                if self?.loadedArtworkTrackKey == targetKey {
+                    self?.artworkImage = nil
+                }
                 return
             }
             comps.queryItems = [
@@ -323,11 +372,17 @@ final class MusicMonitor: ObservableObject {
                            self?.loadedArtworkTrackKey == targetKey,
                            let img = NSImage(data: imgData) {
                             self?.artworkImage = img
+                            return
                         }
                     }
                 }
+                if !Task.isCancelled, self?.loadedArtworkTrackKey == targetKey {
+                    self?.artworkImage = nil
+                }
             } catch {
-                // Ignore artwork fetch failures silently
+                if !Task.isCancelled, self?.loadedArtworkTrackKey == targetKey {
+                    self?.artworkImage = nil
+                }
             }
         }
     }

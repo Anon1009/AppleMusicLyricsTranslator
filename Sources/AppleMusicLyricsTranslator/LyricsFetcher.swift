@@ -2,8 +2,11 @@ import Foundation
 
 struct FetchedLyrics {
     let rawText: String
+    let translatedRawText: String?
+    let romajiRawText: String?
     let source: LyricsSource
     let isSynced: Bool
+    let hasBuiltInTranslation: Bool
     let lines: [LyricLine]
 }
 
@@ -15,10 +18,15 @@ struct LyricSearchCandidate: Identifiable {
     let duration: TimeInterval?
     let source: LyricsSource
     let isSynced: Bool
+    let hasBuiltInTranslation: Bool
     let rawText: String
+    let translatedRawText: String?
+    let romajiRawText: String?
 }
 
 enum LyricsFetcher {
+    private static let maxDurationTolerance: TimeInterval = 18.0
+
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 12
@@ -26,31 +34,58 @@ enum LyricsFetcher {
         return URLSession(configuration: config)
     }()
 
-    static func fetchBestLyrics(for track: TrackInfo) async -> FetchedLyrics? {
+    static func fetchBestLyrics(
+        for track: TrackInfo,
+        preferredSource: PreferredLyricsSource = .neteaseFirst
+    ) async -> FetchedLyrics? {
         // 1. Check embedded lyrics in Apple Music if synced
         let embedded = track.embeddedLyrics.trimmingCharacters(in: .whitespacesAndNewlines)
         if !embedded.isEmpty {
             let parsed = LRCParser.parse(embedded)
             if parsed.isSynced && !parsed.lines.isEmpty {
-                return FetchedLyrics(rawText: embedded, source: .embedded, isSynced: true, lines: parsed.lines)
+                return FetchedLyrics(
+                    rawText: embedded,
+                    translatedRawText: nil,
+                    romajiRawText: nil,
+                    source: .embedded,
+                    isSynced: true,
+                    hasBuiltInTranslation: false,
+                    lines: parsed.lines
+                )
             }
         }
 
-        // 2. LRCLIB exact get -> search
-        if let lrclib = await fetchFromLRCLIB(track: track) {
-            return lrclib
+        // 2. Online sources ordered by user preference
+        switch preferredSource {
+        case .neteaseFirst:
+            if let netease = await fetchFromNetEase(track: track) {
+                return netease
+            }
+            if let lrclib = await fetchFromLRCLIB(track: track) {
+                return lrclib
+            }
+        case .lrclibFirst:
+            if let lrclib = await fetchFromLRCLIB(track: track) {
+                return lrclib
+            }
+            if let netease = await fetchFromNetEase(track: track) {
+                return netease
+            }
         }
 
-        // 3. NetEase fallback
-        if let netease = await fetchFromNetEase(track: track) {
-            return netease
-        }
-
-        // 4. Plain embedded lyrics fallback
+        // 3. Plain embedded lyrics fallback
         if !embedded.isEmpty {
             let parsed = LRCParser.parse(embedded)
             if !parsed.lines.isEmpty {
-                return FetchedLyrics(rawText: embedded, source: .embedded, isSynced: parsed.isSynced, lines: parsed.lines)
+                return FetchedLyrics(
+                    rawText: embedded,
+                    translatedRawText: nil,
+                    romajiRawText: nil,
+                    source: .embedded,
+                    isSynced: parsed.isSynced,
+                    hasBuiltInTranslation: false,
+                    lines: parsed.lines
+                )
             }
         }
 
@@ -59,10 +94,11 @@ enum LyricsFetcher {
 
     static func searchCandidates(query: String) async -> [LyricSearchCandidate] {
         var results: [LyricSearchCandidate] = []
-        async let lrcResults = searchLRCLIB(trackName: query, artistName: nil, genericQuery: query)
         async let neteaseResults = searchNetEaseCandidates(query: query)
+        async let lrcResults = searchLRCLIB(trackName: query, artistName: nil, genericQuery: query)
 
-        let (lrc, ne) = await (lrcResults, neteaseResults)
+        let (ne, lrc) = await (neteaseResults, lrcResults)
+        results.append(contentsOf: ne)
         for item in lrc {
             let raw = item.syncedLyrics ?? item.plainLyrics ?? ""
             guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
@@ -74,10 +110,12 @@ enum LyricsFetcher {
                 duration: item.duration,
                 source: .lrclib,
                 isSynced: !(item.syncedLyrics ?? "").isEmpty,
-                rawText: raw
+                hasBuiltInTranslation: false,
+                rawText: raw,
+                translatedRawText: nil,
+                romajiRawText: nil
             ))
         }
-        results.append(contentsOf: ne)
         return results
     }
 
@@ -118,8 +156,8 @@ enum LyricsFetcher {
 
         // Fallback to /api/search
         let candidates = await searchLRCLIB(trackName: cleanTitle, artistName: cleanArtist, genericQuery: nil)
-        let best = pickBestLRCLIBRecord(candidates, targetDuration: track.duration)
-        if let best, let fetched = convertLRCLIBRecord(best) {
+        if let best = pickBestLRCLIBRecord(candidates, targetDuration: track.duration),
+           let fetched = convertLRCLIBRecord(best) {
             return fetched
         }
 
@@ -152,7 +190,21 @@ enum LyricsFetcher {
             !($0.syncedLyrics ?? "").isEmpty || !($0.plainLyrics ?? "").isEmpty
         }
         guard !nonEmpty.isEmpty else { return nil }
-        return nonEmpty.min { lhs, rhs in
+
+        let pool: [LRCLIBRecord]
+        if targetDuration > 10 {
+            let withinTolerance = nonEmpty.filter { record in
+                guard let dur = record.duration, dur > 0 else { return true }
+                return abs(dur - targetDuration) <= maxDurationTolerance
+            }
+            // Reject obviously mismatched Live/Remix versions when duration metadata is present
+            guard !withinTolerance.isEmpty else { return nil }
+            pool = withinTolerance
+        } else {
+            pool = nonEmpty
+        }
+
+        return pool.min { lhs, rhs in
             let lSynced = !(lhs.syncedLyrics ?? "").isEmpty
             let rSynced = !(rhs.syncedLyrics ?? "").isEmpty
             if lSynced != rSynced { return lSynced }
@@ -166,19 +218,35 @@ enum LyricsFetcher {
         if let synced = record.syncedLyrics, !synced.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let parsed = LRCParser.parse(synced)
             if !parsed.lines.isEmpty {
-                return FetchedLyrics(rawText: synced, source: .lrclib, isSynced: parsed.isSynced, lines: parsed.lines)
+                return FetchedLyrics(
+                    rawText: synced,
+                    translatedRawText: nil,
+                    romajiRawText: nil,
+                    source: .lrclib,
+                    isSynced: parsed.isSynced,
+                    hasBuiltInTranslation: false,
+                    lines: parsed.lines
+                )
             }
         }
         if let plain = record.plainLyrics, !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let parsed = LRCParser.parse(plain)
             if !parsed.lines.isEmpty {
-                return FetchedLyrics(rawText: plain, source: .lrclib, isSynced: false, lines: parsed.lines)
+                return FetchedLyrics(
+                    rawText: plain,
+                    translatedRawText: nil,
+                    romajiRawText: nil,
+                    source: .lrclib,
+                    isSynced: false,
+                    hasBuiltInTranslation: false,
+                    lines: parsed.lines
+                )
             }
         }
         return nil
     }
 
-    // MARK: - NetEase Fallback
+    // MARK: - NetEase Cloud Music
 
     private struct NetEaseSearchResponse: Decodable {
         struct Result: Decodable {
@@ -201,24 +269,60 @@ enum LyricsFetcher {
             let lyric: String?
         }
         let lrc: LyricBlock?
+        let tlyric: LyricBlock?
+        let romalrc: LyricBlock?
+    }
+
+    private struct NetEaseLyricBundle {
+        let rawLRC: String
+        let translatedLRC: String?
+        let romajiLRC: String?
     }
 
     private static func fetchFromNetEase(track: TrackInfo) async -> FetchedLyrics? {
         let query = "\(LRCParser.normalizeQuery(track.name)) \(LRCParser.normalizeQuery(track.artist))"
-        let candidates = await searchNetEaseSongs(query: query, limit: 5)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return nil }
+
+        let candidates = await searchNetEaseSongs(query: query, limit: 8)
         guard !candidates.isEmpty else { return nil }
 
-        let sorted = candidates.sorted { lhs, rhs in
+        let filtered: [NetEaseSearchResponse.Result.Song]
+        if track.duration > 10 {
+            let within = candidates.filter { song in
+                guard let ms = song.duration, ms > 0 else { return true }
+                return abs(Double(ms) / 1000.0 - track.duration) <= maxDurationTolerance
+            }
+            guard !within.isEmpty else { return nil }
+            filtered = within
+        } else {
+            filtered = candidates
+        }
+
+        let sorted = filtered.sorted { lhs, rhs in
             let lDur = Double(lhs.duration ?? 0) / 1000.0
             let rDur = Double(rhs.duration ?? 0) / 1000.0
             return abs(lDur - track.duration) < abs(rDur - track.duration)
         }
 
         for song in sorted.prefix(3) {
-            if let raw = await fetchNetEaseLyricText(songId: song.id) {
-                let parsed = LRCParser.parse(raw)
+            if let bundle = await fetchNetEaseLyricBundle(songId: song.id) {
+                let parsed = LRCParser.parse(bundle.rawLRC)
                 if !parsed.lines.isEmpty {
-                    return FetchedLyrics(rawText: raw, source: .netease, isSynced: parsed.isSynced, lines: parsed.lines)
+                    let merged = LRCParser.mergeAnnotations(
+                        into: parsed.lines,
+                        translatedLRC: bundle.translatedLRC,
+                        romajiLRC: bundle.romajiLRC
+                    )
+                    return FetchedLyrics(
+                        rawText: bundle.rawLRC,
+                        translatedRawText: bundle.translatedLRC,
+                        romajiRawText: bundle.romajiLRC,
+                        source: .netease,
+                        isSynced: parsed.isSynced,
+                        hasBuiltInTranslation: merged.hasTranslation,
+                        lines: merged.lines
+                    )
                 }
             }
         }
@@ -226,12 +330,17 @@ enum LyricsFetcher {
     }
 
     private static func searchNetEaseCandidates(query: String) async -> [LyricSearchCandidate] {
-        let songs = await searchNetEaseSongs(query: query, limit: 5)
+        let songs = await searchNetEaseSongs(query: query, limit: 6)
         var output: [LyricSearchCandidate] = []
         for song in songs {
-            if let raw = await fetchNetEaseLyricText(songId: song.id) {
-                let parsed = LRCParser.parse(raw)
+            if let bundle = await fetchNetEaseLyricBundle(songId: song.id) {
+                let parsed = LRCParser.parse(bundle.rawLRC)
                 guard !parsed.lines.isEmpty else { continue }
+                let merged = LRCParser.mergeAnnotations(
+                    into: parsed.lines,
+                    translatedLRC: bundle.translatedLRC,
+                    romajiLRC: bundle.romajiLRC
+                )
                 output.append(LyricSearchCandidate(
                     id: "netease-\(song.id)",
                     title: song.name,
@@ -240,7 +349,10 @@ enum LyricsFetcher {
                     duration: song.duration.map { Double($0) / 1000.0 },
                     source: .netease,
                     isSynced: parsed.isSynced,
-                    rawText: raw
+                    hasBuiltInTranslation: merged.hasTranslation,
+                    rawText: bundle.rawLRC,
+                    translatedRawText: bundle.translatedLRC,
+                    romajiRawText: bundle.romajiLRC
                 ))
             }
         }
@@ -259,22 +371,31 @@ enum LyricsFetcher {
         return res?.result?.songs ?? []
     }
 
-    private static func fetchNetEaseLyricText(songId: Int) async -> String? {
+    private static func fetchNetEaseLyricBundle(songId: Int) async -> NetEaseLyricBundle? {
         var comps = URLComponents(string: "https://music.163.com/api/song/lyric")!
         comps.queryItems = [
             URLQueryItem(name: "id", value: "\(songId)"),
             URLQueryItem(name: "lv", value: "1"),
-            URLQueryItem(name: "tv", value: "-1")
+            URLQueryItem(name: "tv", value: "1"),
+            URLQueryItem(name: "rv", value: "1")
         ]
         guard let url = comps.url else { return nil }
         let res = await fetchJSON(NetEaseLyricResponse.self, url: url, headers: ["User-Agent": "Mozilla/5.0"])
         let raw = res?.lrc?.lyric?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return raw.isEmpty ? nil : raw
+        guard !raw.isEmpty else { return nil }
+
+        let trans = res?.tlyric?.lyric?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let roma = res?.romalrc?.lyric?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return NetEaseLyricBundle(
+            rawLRC: raw,
+            translatedLRC: (trans?.isEmpty == false) ? trans : nil,
+            romajiLRC: (roma?.isEmpty == false) ? roma : nil
+        )
     }
 
     private static func fetchJSON<T: Decodable>(_ type: T.Type, url: URL, headers: [String: String] = [:]) async -> T? {
         var request = URLRequest(url: url)
-        request.setValue("AppleMusicLyricsTranslator/1.0", forHTTPHeaderField: "User-Agent")
+        request.setValue("AppleMusicLyricsTranslator/1.1", forHTTPHeaderField: "User-Agent")
         for (k, v) in headers {
             request.setValue(v, forHTTPHeaderField: k)
         }

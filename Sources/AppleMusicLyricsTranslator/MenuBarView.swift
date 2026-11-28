@@ -12,7 +12,7 @@ struct MenuBarView: View {
                 if coordinator.track.isEmpty {
                     Text("Apple Music 未播放")
                         .font(.headline)
-                    Text("播放日语歌曲时将自动匹配并翻译歌词")
+                    Text("播放外语歌曲时将自动匹配并翻译歌词")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {
@@ -33,8 +33,8 @@ struct MenuBarView: View {
             Divider()
 
             // Quick Toggles
-            Toggle("显示桌面悬浮歌词", isOn: $settings.showFloatingWindow)
-            Toggle("锁定浮窗（鼠标穿透）", isOn: $settings.clickThroughLocked)
+            Toggle("显示桌面悬浮歌词 (⌘⇧L)", isOn: $settings.showFloatingWindow)
+            Toggle("锁定浮窗穿透 (⌘⇧K)", isOn: $settings.clickThroughLocked)
             Toggle("显示中文翻译", isOn: $settings.showTranslation)
 
             HStack {
@@ -53,7 +53,7 @@ struct MenuBarView: View {
                 .frame(width: 145)
             }
 
-            // Time offset controls
+            // Time offset controls (persisted per track)
             HStack(spacing: 6) {
                 Text("时间轴偏移")
                     .font(.subheadline)
@@ -64,16 +64,23 @@ struct MenuBarView: View {
                     coordinator.resetOffset()
                 }
                 .controlSize(.small)
-                .help("点击重置为 0.0s")
+                .help("点击重置为 0.0s（按歌曲自动记住）")
                 Button("+0.2s") { coordinator.adjustOffset(by: 0.2) }
                     .controlSize(.small)
+            }
+
+            if coordinator.hasManualOverride {
+                Button("恢复自动匹配歌词") {
+                    coordinator.clearManualLyricsOverride()
+                }
+                .controlSize(.small)
             }
 
             Divider()
 
             // Actions
             HStack {
-                Button("重新翻译") {
+                Button("AI 重译") {
                     coordinator.retranslateCurrentTrack()
                 }
                 .disabled(coordinator.track.isEmpty)
@@ -90,6 +97,6 @@ struct MenuBarView: View {
             }
         }
         .padding(14)
-        .frame(width: 300)
+        .frame(width: 310)
     }
 }

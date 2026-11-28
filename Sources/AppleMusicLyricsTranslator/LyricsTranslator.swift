@@ -28,13 +28,15 @@ actor LyricsCache {
     static let shared = LyricsCache()
 
     private let cacheDir: URL
+    private let prefsDir: URL
 
     init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        self.cacheDir = appSupport
-            .appendingPathComponent("AppleMusicLyricsTranslator", isDirectory: true)
-            .appendingPathComponent("cache", isDirectory: true)
+        let rootDir = appSupport.appendingPathComponent("AppleMusicLyricsTranslator", isDirectory: true)
+        self.cacheDir = rootDir.appendingPathComponent("cache", isDirectory: true)
+        self.prefsDir = rootDir.appendingPathComponent("prefs", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: prefsDir, withIntermediateDirectories: true)
     }
 
     func hashText(_ text: String) -> String {
@@ -47,6 +49,11 @@ actor LyricsCache {
         return cacheDir.appendingPathComponent("\(key).json")
     }
 
+    private func prefsURL(trackKey: String) -> URL {
+        let key = hashText(trackKey)
+        return prefsDir.appendingPathComponent("\(key).json")
+    }
+
     func load(trackKey: String, rawHash: String) -> CachedTrackLyrics? {
         let url = fileURL(trackKey: trackKey, rawHash: rawHash)
         guard let data = try? Data(contentsOf: url) else { return nil }
@@ -56,6 +63,27 @@ actor LyricsCache {
     func save(_ entry: CachedTrackLyrics) {
         let url = fileURL(trackKey: entry.trackKey, rawHash: entry.rawLyricsHash)
         if let data = try? JSONEncoder().encode(entry) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    func loadTrackPreferences(trackKey: String) -> TrackPreferences {
+        let url = prefsURL(trackKey: trackKey)
+        guard let data = try? Data(contentsOf: url),
+              let prefs = try? JSONDecoder().decode(TrackPreferences.self, from: data) else {
+            return TrackPreferences()
+        }
+        return prefs
+    }
+
+    func saveTrackPreferences(_ prefs: TrackPreferences, trackKey: String) {
+        let url = prefsURL(trackKey: trackKey)
+        let isEmpty = prefs.timeOffset == 0.0 && prefs.manualRawLyrics == nil
+        if isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        if let data = try? JSONEncoder().encode(prefs) {
             try? data.write(to: url, options: .atomic)
         }
     }
@@ -111,28 +139,39 @@ enum LyricsTranslator {
         _ lines: [LyricLine],
         trackTitle: String,
         artist: String,
+        language: SongLanguage,
+        priorityLineIndex: Int = 0,
         config: ProviderConfig,
-        onProgress: @escaping @Sendable (String) -> Void
+        onProgress: @escaping @Sendable (String) -> Void,
+        onPartialUpdate: @escaping @Sendable ([LyricLine]) -> Void
     ) async throws -> [LyricLine] {
         if config.preset.requiresAPIKey && config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw TranslationError.missingAPIKey
         }
 
         var result = lines
-        let chunkSize = 40
+        let chunkSize = 25
         let totalChunks = max(1, Int(ceil(Double(lines.count) / Double(chunkSize))))
 
-        for chunkIndex in 0..<totalChunks {
+        // Prioritize the chunk containing current playback line, then subsequent chunks, then earlier chunks
+        let clampedPriority = max(0, min(max(0, lines.count - 1), priorityLineIndex))
+        let startChunk = min(totalChunks - 1, clampedPriority / chunkSize)
+        let orderedChunks = Array(startChunk..<totalChunks) + Array(0..<startChunk)
+
+        for (stepIndex, chunkIndex) in orderedChunks.enumerated() {
+            try Task.checkCancellation()
+
             let start = chunkIndex * chunkSize
             let end = min(start + chunkSize, lines.count)
             let slice = Array(lines[start..<end])
 
-            onProgress(totalChunks > 1 ? "AI 翻译中 (\(chunkIndex + 1)/\(totalChunks))…" : "AI 翻译中…")
+            onProgress(totalChunks > 1 ? "AI 翻译中 (\(stepIndex + 1)/\(totalChunks))…" : "AI 翻译中…")
 
             let items = try await translateBatch(
                 slice,
                 trackTitle: trackTitle,
                 artist: artist,
+                language: language,
                 config: config
             )
 
@@ -144,11 +183,19 @@ enum LyricsTranslator {
             for idx in start..<end {
                 let lineID = result[idx].id
                 if let translated = lookup[lineID] {
-                    result[idx].translation = translated.zh?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    result[idx].kana = translated.kana?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    result[idx].romaji = translated.romaji?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let zh = translated.zh?.trimmingCharacters(in: .whitespacesAndNewlines), !zh.isEmpty {
+                        result[idx].translation = zh
+                    }
+                    if let kana = translated.kana?.trimmingCharacters(in: .whitespacesAndNewlines), !kana.isEmpty {
+                        result[idx].kana = kana
+                    }
+                    if let romaji = translated.romaji?.trimmingCharacters(in: .whitespacesAndNewlines), !romaji.isEmpty {
+                        result[idx].romaji = romaji
+                    }
                 }
             }
+
+            onPartialUpdate(result)
         }
 
         return result
@@ -160,7 +207,13 @@ enum LyricsTranslator {
         }
         let sample = [LyricLine(id: 0, time: 0, original: "夜に駆ける")]
         let start = Date()
-        let translated = try await translateBatch(sample, trackTitle: "Test", artist: "YOASOBI", config: config)
+        let translated = try await translateBatch(
+            sample,
+            trackTitle: "Test",
+            artist: "YOASOBI",
+            language: .japanese,
+            config: config
+        )
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         if let first = translated.first {
             return "连接成功 (\(ms)ms)：\(first.zh ?? "") [\(first.kana ?? "")]"
@@ -172,23 +225,39 @@ enum LyricsTranslator {
         _ lines: [LyricLine],
         trackTitle: String,
         artist: String,
+        language: SongLanguage,
         config: ProviderConfig
     ) async throws -> [TranslatedItem] {
         let numberedLines = lines.map { "\($0.id): \($0.original)" }.joined(separator: "\n")
 
-        let systemPrompt = """
-        你是一位精通日语歌曲歌词意译与日汉语言学的专业翻译。
-        请将给定的歌词逐行处理，并严格只输出一个 JSON 数组（不要输出任何解释或多余文本），每个元素格式如下：
-        {"i": 行号整数, "zh": "自然流畅的简体中文歌词翻译", "kana": "汉字注音版原文（仅在汉字词后用括号标假名，如 交差点(こうさてん)の真(ま)ん中(なか)；纯假名或英文保持原样）", "romaji": "该行日语的平文式罗马音"}
-        要求：
-        1. 保持每行与原歌词的对应关系，不可合并或遗漏行号 i。
-        2. 中文翻译需符合歌曲意境与中文歌词节奏，信达雅，避免机翻腔。
-        3. 若某行本身是纯英文、音效词或人名，zh 可保留或给出恰当译法，kana 与 romaji 合理填写。
-        4. 输出必须是合法的 JSON 数组。
-        """
+        let systemPrompt: String
+        if language == .japanese {
+            systemPrompt = """
+            你是一位精通日语歌曲歌词意译与日汉语言学的专业翻译。
+            请将给定的歌词逐行处理，并严格只输出一个 JSON 数组（不要输出任何解释或多余文本），每个元素格式如下：
+            {"i": 行号整数, "zh": "自然流畅的简体中文歌词翻译", "kana": "汉字注音版原文（仅在汉字词后用括号标假名，如 交差点(こうさてん)の真(ま)ん中(なか)；纯假名或英文保持原样）", "romaji": "该行日语的平文式罗马音"}
+            要求：
+            1. 保持每行与原歌词的对应关系，不可合并或遗漏行号 i。
+            2. 中文翻译需符合歌曲意境与中文歌词节奏，信达雅，避免机翻腔。
+            3. 若某行本身是纯英文、音效词或人名，zh 可保留或给出恰当译法，kana 与 romaji 合理填写。
+            4. 输出必须是合法的 JSON 数组。
+            """
+        } else {
+            systemPrompt = """
+            你是一位精通多语种（英语、韩语、法语、西班牙语等）歌曲歌词意译的专业翻译。
+            请将给定的歌词逐行翻译为自然流畅的简体中文，并严格只输出一个 JSON 数组（不要输出任何解释或多余文本），每个元素格式如下：
+            {"i": 行号整数, "zh": "自然流畅的简体中文歌词翻译"}
+            要求：
+            1. 保持每行与原歌词的对应关系，不可合并或遗漏行号 i。
+            2. 中文翻译需符合歌曲意境、押韵与节奏感，信达雅，避免生硬机翻腔。
+            3. 若某行本身已是简体中文、纯语气词或人名，zh 保留原意或简洁处理。
+            4. 输出必须是合法的 JSON 数组。
+            """
+        }
 
         let userPrompt = """
         歌曲：\(trackTitle) - \(artist)
+        语种：\(language.rawValue)
         歌词列表：
         \(numberedLines)
         """
