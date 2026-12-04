@@ -11,7 +11,7 @@
     <AssemblyName>AppleMusicLyricsTranslator</AssemblyName>
     <RootNamespace>AppleMusicLyricsTranslator</RootNamespace>
     <ApplicationIcon>Resources\AppIcon.ico</ApplicationIcon>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <Product>Apple Music &amp; Spotify Lyrics Translator</Product>
     <Company>Anon1009</Company>
     <Copyright>Copyright (c) 2026 Anon1009</Copyright>

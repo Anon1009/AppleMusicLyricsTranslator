@@ -393,7 +393,6 @@ public partial class FloatingLyricsWindow : Window
 
     private void RenderLyrics()
     {
-        StatusBadgeText.Text = _coordinator.BadgeText;
         LyricsStackPanel.Children.Clear();
 
         switch (_coordinator.StatusKind)
@@ -685,7 +684,6 @@ public partial class FloatingLyricsWindow : Window
     private void CardRoot_MouseEnter(object sender, MouseEventArgs e)
     {
         if (_settings.ClickThroughLocked) return;
-        StatusBadgeText.Visibility = Visibility.Visible;
         HoverButtonsPanel.Visibility = Visibility.Visible;
         ResizeHintText.Visibility = Visibility.Visible;
         HideButton.Opacity = 0.88;
@@ -693,7 +691,6 @@ public partial class FloatingLyricsWindow : Window
 
     private void CardRoot_MouseLeave(object sender, MouseEventArgs e)
     {
-        StatusBadgeText.Visibility = Visibility.Collapsed;
         HoverButtonsPanel.Visibility = Visibility.Collapsed;
         ResizeHintText.Visibility = Visibility.Collapsed;
         HideButton.Opacity = 0.4;

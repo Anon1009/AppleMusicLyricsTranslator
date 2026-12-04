@@ -94,6 +94,17 @@ enum LRCParser {
         return ParsedResult(lines: plainLines, isSynced: false)
     }
 
+    static func isCreditLine(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixes = [
+            "作词", "作曲", "编曲", "制作人", "监制", "混音", "母带", "录音", "和声", "吉他", "贝斯", "鼓",
+            "詞：", "曲：", "词：", "曲：", "词 :", "曲 :", "詞 :", "曲 :",
+            "lyricist", "composer", "arranger", "producer", "lyrics by", "composed by"
+        ]
+        let lower = t.lowercased()
+        return prefixes.contains { lower.hasPrefix($0) }
+    }
+
     static func mergeAnnotations(
         into lines: [LyricLine],
         translatedLRC: String?,
@@ -106,20 +117,12 @@ enum LRCParser {
         if let translatedLRC, !translatedLRC.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let parsedTrans = parse(translatedLRC)
             if parsedTrans.isSynced && !parsedTrans.lines.isEmpty {
-                var used = Set<Int>()
-                for i in merged.indices {
-                    if let matchIdx = nearestTimestampIndex(
-                        target: merged[i].time,
-                        in: parsedTrans.lines,
-                        excluding: used,
-                        tolerance: 0.5
-                    ) {
-                        used.insert(matchIdx)
-                        let text = parsedTrans.lines[matchIdx].original.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !text.isEmpty {
-                            merged[i].translation = text
-                            matchedTransCount += 1
-                        }
+                let pairs = alignAnnotationsGlobally(baseLines: merged, annotations: parsedTrans.lines)
+                for (origIdx, annIdx) in pairs {
+                    let text = parsedTrans.lines[annIdx].original.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty {
+                        merged[origIdx].translation = text
+                        matchedTransCount += 1
                     }
                 }
             }
@@ -128,45 +131,75 @@ enum LRCParser {
         if let romajiLRC, !romajiLRC.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let parsedRoma = parse(romajiLRC)
             if parsedRoma.isSynced && !parsedRoma.lines.isEmpty {
-                var used = Set<Int>()
-                for i in merged.indices {
-                    if let matchIdx = nearestTimestampIndex(
-                        target: merged[i].time,
-                        in: parsedRoma.lines,
-                        excluding: used,
-                        tolerance: 0.5
-                    ) {
-                        used.insert(matchIdx)
-                        let text = parsedRoma.lines[matchIdx].original.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !text.isEmpty {
-                            merged[i].romaji = text
-                        }
+                let pairs = alignAnnotationsGlobally(baseLines: merged, annotations: parsedRoma.lines)
+                for (origIdx, annIdx) in pairs {
+                    let text = parsedRoma.lines[annIdx].original.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty {
+                        merged[origIdx].romaji = text
                     }
                 }
             }
         }
 
-        let coverage = Double(matchedTransCount) / Double(max(1, merged.count))
+        let contentCount = merged.filter { !isCreditLine($0.original) }.count
+        let denom = max(1, contentCount)
+        let coverage = Double(matchedTransCount) / Double(denom)
         let hasTranslation = matchedTransCount >= 3 && coverage >= 0.35
         return (merged, hasTranslation)
     }
 
-    private static func nearestTimestampIndex(
-        target: TimeInterval,
-        in candidates: [LyricLine],
-        excluding used: Set<Int>,
-        tolerance: TimeInterval
-    ) -> Int? {
-        var bestIdx: Int?
-        var bestDiff = tolerance
-        for (idx, line) in candidates.enumerated() where !used.contains(idx) {
-            let diff = abs(line.time - target)
-            if diff <= bestDiff {
-                bestDiff = diff
-                bestIdx = idx
+    /// Globally aligns annotations to base lyric lines by smallest timestamp delta first
+    /// so exact/near-exact matches always win and intro credit lines never steal lyric translations.
+    private static func alignAnnotationsGlobally(
+        baseLines: [LyricLine],
+        annotations: [LyricLine]
+    ) -> [(origIdx: Int, annIdx: Int)] {
+        struct CandidatePair {
+            let origIdx: Int
+            let annIdx: Int
+            let diff: TimeInterval
+        }
+
+        var pairs: [CandidatePair] = []
+        let maxTolerance: TimeInterval = 0.35
+
+        for (i, base) in baseLines.enumerated() {
+            let baseIsCredit = isCreditLine(base.original)
+            for (j, ann) in annotations.enumerated() {
+                let annIsCredit = isCreditLine(ann.original)
+                // Prevent credit metadata lines from stealing actual lyric translations
+                if baseIsCredit != annIsCredit { continue }
+                let diff = abs(base.time - ann.time)
+                if diff <= maxTolerance {
+                    pairs.append(CandidatePair(origIdx: i, annIdx: j, diff: diff))
+                }
             }
         }
-        return bestIdx
+
+        // Exact matches (diff ~ 0) first; preserve lyric order on ties (e.g. duplicate timestamps)
+        pairs.sort { lhs, rhs in
+            if abs(lhs.diff - rhs.diff) > 0.001 {
+                return lhs.diff < rhs.diff
+            }
+            if lhs.origIdx != rhs.origIdx {
+                return lhs.origIdx < rhs.origIdx
+            }
+            return lhs.annIdx < rhs.annIdx
+        }
+
+        var usedOrig = Set<Int>()
+        var usedAnn = Set<Int>()
+        var matched: [(origIdx: Int, annIdx: Int)] = []
+
+        for pair in pairs {
+            if usedOrig.contains(pair.origIdx) || usedAnn.contains(pair.annIdx) {
+                continue
+            }
+            usedOrig.insert(pair.origIdx)
+            usedAnn.insert(pair.annIdx)
+            matched.append((pair.origIdx, pair.annIdx))
+        }
+        return matched
     }
 
     static func containsJapaneseKana(_ text: String) -> Bool {
@@ -248,6 +281,7 @@ enum LRCParser {
             #"\s*-\s*EP$"#,
             #"\s*\((?:feat\.|ft\.|featuring|with)[^)]*\)"#,
             #"\s*\[(?:feat\.|ft\.|featuring|with)[^\]]*\]"#,
+            #"\s*\((?:from\s+[^)]*)\)"#,
             #"\s*\((?:Remastered|Live|Acoustic|Instrumental|TV Size|Anime Ver\.?)[^)]*\)"#
         ]
         for pattern in patterns {

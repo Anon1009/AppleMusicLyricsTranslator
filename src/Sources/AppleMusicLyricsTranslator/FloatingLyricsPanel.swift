@@ -437,14 +437,9 @@ struct FloatingLyricsOverlayView: View {
         .overlay(alignment: .top) {
             if !settings.clickThroughLocked {
                 HStack(spacing: 10) {
+                    Spacer()
+
                     if uiState.isHovering {
-                        Text(coordinator.status.badgeText)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundColor(.white.opacity(0.65))
-                            .lineLimit(1)
-
-                        Spacer()
-
                         Button {
                             settings.clickThroughLocked = true
                         } label: {
@@ -469,8 +464,6 @@ struct FloatingLyricsOverlayView: View {
                         }
                         .buttonStyle(.plain)
                         .help("退出软件")
-                    } else {
-                        Spacer()
                     }
 
                     Button {

@@ -262,6 +262,77 @@ public static class LyricsTranslator
             : $"连接成功 ({sw.ElapsedMilliseconds}ms)";
     }
 
+    private sealed class NativeAliasResponse
+    {
+        public List<string>? Titles { get; set; }
+        public List<string>? Artists { get; set; }
+    }
+
+    public static async Task<(List<string> Titles, List<string> Artists)> ResolveNativeAliasesAsync(
+        string trackTitle,
+        string artist,
+        ProviderConfig config,
+        CancellationToken ct = default)
+    {
+        if (config.Preset.RequiresApiKey() && string.IsNullOrWhiteSpace(config.ApiKey))
+        {
+            return (new List<string>(), new List<string>());
+        }
+
+        const string systemPrompt = """
+            你是一位精通中日韩欧美流行音乐曲库的元数据专家。
+            用户提供在 Apple Music/Spotify 中显示的歌名与歌手（可能是英文译名或罗马音），请推断该歌曲在原发行语种（日文/韩文/中文）以及网易云音乐中可能使用的官方歌名与歌手名。
+            严格只输出一个 JSON 对象，不要包含任何解释：
+            {"titles": ["原语种官方歌名", "常见中文译名(如有)"], "artists": ["原语种歌手名"]}
+            若不确定或本身已是原语种英文歌，请返回空数组 {"titles": [], "artists": []}，切勿胡编。
+            """;
+
+        var userPrompt = $"歌名：{trackTitle}\n歌手：{artist}";
+
+        try
+        {
+            string rawText = config.Preset switch
+            {
+                LLMProviderPreset.Gemini => await CallGeminiAsync(systemPrompt, userPrompt, config, ct),
+                LLMProviderPreset.Ollama => await CallOllamaAsync(systemPrompt, userPrompt, config, ct),
+                _ => await CallOpenAICompatibleAsync(systemPrompt, userPrompt, config, ct)
+            };
+
+            var cleaned = ExtractJsonObjectString(rawText);
+            var parsed = JsonSerializer.Deserialize<NativeAliasResponse>(cleaned, JsonOpts);
+            var titles = (parsed?.Titles ?? new List<string>())
+                .Select(t => t.Trim())
+                .Where(t => !string.IsNullOrEmpty(t))
+                .ToList();
+            var artists = (parsed?.Artists ?? new List<string>())
+                .Select(a => a.Trim())
+                .Where(a => !string.IsNullOrEmpty(a))
+                .ToList();
+            return (titles, artists);
+        }
+        catch
+        {
+            return (new List<string>(), new List<string>());
+        }
+    }
+
+    private static string ExtractJsonObjectString(string raw)
+    {
+        var s = raw.Trim();
+        if (s.StartsWith("```", StringComparison.Ordinal))
+        {
+            var firstNl = s.IndexOf('\n');
+            if (firstNl >= 0) s = s[(firstNl + 1)..];
+            var lastFence = s.LastIndexOf("```", StringComparison.Ordinal);
+            if (lastFence >= 0) s = s[..lastFence];
+            s = s.Trim();
+        }
+        var start = s.IndexOf('{');
+        var end = s.LastIndexOf('}');
+        if (start >= 0 && end >= start) return s[start..(end + 1)];
+        return s;
+    }
+
     private static async Task<List<TranslatedItem>> TranslateBatchAsync(
         List<LyricLine> lines,
         string trackTitle,

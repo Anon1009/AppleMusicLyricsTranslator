@@ -24,6 +24,7 @@ public static class LrcParser
         new(@"\s*-\s*EP$", RegexOptions.Compiled | RegexOptions.IgnoreCase),
         new(@"\s*\((?:feat\.|ft\.|featuring|with)[^)]*\)", RegexOptions.Compiled | RegexOptions.IgnoreCase),
         new(@"\s*\[(?:feat\.|ft\.|featuring|with)[^\]]*\]", RegexOptions.Compiled | RegexOptions.IgnoreCase),
+        new(@"\s*\((?:from\s+[^)]*)\)", RegexOptions.Compiled | RegexOptions.IgnoreCase),
         new(@"\s*\((?:Remastered|Live|Acoustic|Instrumental|TV Size|Anime Ver\.?)[^)]*\)", RegexOptions.Compiled | RegexOptions.IgnoreCase)
     };
 
@@ -105,6 +106,18 @@ public static class LrcParser
         return new ParsedResult(plainLines, false);
     }
 
+    public static bool IsCreditLine(string text)
+    {
+        var lower = text.Trim().ToLowerInvariant();
+        string[] prefixes =
+        {
+            "作词", "作曲", "编曲", "制作人", "监制", "混音", "母带", "录音", "和声", "吉他", "贝斯", "鼓",
+            "詞：", "曲：", "词：", "曲：", "词 :", "曲 :", "詞 :", "曲 :",
+            "lyricist", "composer", "arranger", "producer", "lyrics by", "composed by"
+        };
+        return prefixes.Any(p => lower.StartsWith(p, StringComparison.Ordinal));
+    }
+
     public static (List<LyricLine> Lines, bool HasTranslation) MergeAnnotations(
         List<LyricLine> lines,
         string? translatedLrc,
@@ -119,19 +132,13 @@ public static class LrcParser
             var parsedTrans = Parse(translatedLrc);
             if (parsedTrans.IsSynced && parsedTrans.Lines.Count > 0)
             {
-                var used = new HashSet<int>();
-                for (int i = 0; i < merged.Count; i++)
+                foreach (var (origIdx, annIdx) in AlignAnnotationsGlobally(merged, parsedTrans.Lines))
                 {
-                    var matchIdx = NearestTimestampIndex(merged[i].Time, parsedTrans.Lines, used, 0.5);
-                    if (matchIdx.HasValue)
+                    var text = parsedTrans.Lines[annIdx].Original.Trim();
+                    if (!string.IsNullOrEmpty(text))
                     {
-                        used.Add(matchIdx.Value);
-                        var text = parsedTrans.Lines[matchIdx.Value].Original.Trim();
-                        if (!string.IsNullOrEmpty(text))
-                        {
-                            merged[i].Translation = text;
-                            matchedTransCount++;
-                        }
+                        merged[origIdx].Translation = text;
+                        matchedTransCount++;
                     }
                 }
             }
@@ -142,43 +149,64 @@ public static class LrcParser
             var parsedRoma = Parse(romajiLrc);
             if (parsedRoma.IsSynced && parsedRoma.Lines.Count > 0)
             {
-                var used = new HashSet<int>();
-                for (int i = 0; i < merged.Count; i++)
+                foreach (var (origIdx, annIdx) in AlignAnnotationsGlobally(merged, parsedRoma.Lines))
                 {
-                    var matchIdx = NearestTimestampIndex(merged[i].Time, parsedRoma.Lines, used, 0.5);
-                    if (matchIdx.HasValue)
+                    var text = parsedRoma.Lines[annIdx].Original.Trim();
+                    if (!string.IsNullOrEmpty(text))
                     {
-                        used.Add(matchIdx.Value);
-                        var text = parsedRoma.Lines[matchIdx.Value].Original.Trim();
-                        if (!string.IsNullOrEmpty(text))
-                        {
-                            merged[i].Romaji = text;
-                        }
+                        merged[origIdx].Romaji = text;
                     }
                 }
             }
         }
 
-        double coverage = (double)matchedTransCount / Math.Max(1, merged.Count);
+        int contentCount = merged.Count(l => !IsCreditLine(l.Original));
+        double coverage = (double)matchedTransCount / Math.Max(1, contentCount);
         bool hasTranslation = matchedTransCount >= 3 && coverage >= 0.35;
         return (merged, hasTranslation);
     }
 
-    private static int? NearestTimestampIndex(double target, List<LyricLine> candidates, HashSet<int> used, double tolerance)
+    private static List<(int OrigIdx, int AnnIdx)> AlignAnnotationsGlobally(
+        List<LyricLine> baseLines,
+        List<LyricLine> annotations)
     {
-        int? bestIdx = null;
-        double bestDiff = tolerance;
-        for (int i = 0; i < candidates.Count; i++)
+        const double maxTolerance = 0.35;
+        var pairs = new List<(int OrigIdx, int AnnIdx, double Diff)>();
+
+        for (int i = 0; i < baseLines.Count; i++)
         {
-            if (used.Contains(i)) continue;
-            double diff = Math.Abs(candidates[i].Time - target);
-            if (diff <= bestDiff)
+            bool baseIsCredit = IsCreditLine(baseLines[i].Original);
+            for (int j = 0; j < annotations.Count; j++)
             {
-                bestDiff = diff;
-                bestIdx = i;
+                bool annIsCredit = IsCreditLine(annotations[j].Original);
+                if (baseIsCredit != annIsCredit) continue;
+                double diff = Math.Abs(baseLines[i].Time - annotations[j].Time);
+                if (diff <= maxTolerance)
+                {
+                    pairs.Add((i, j, diff));
+                }
             }
         }
-        return bestIdx;
+
+        pairs.Sort((a, b) =>
+        {
+            if (Math.Abs(a.Diff - b.Diff) > 0.001) return a.Diff.CompareTo(b.Diff);
+            if (a.OrigIdx != b.OrigIdx) return a.OrigIdx.CompareTo(b.OrigIdx);
+            return a.AnnIdx.CompareTo(b.AnnIdx);
+        });
+
+        var usedOrig = new HashSet<int>();
+        var usedAnn = new HashSet<int>();
+        var matched = new List<(int OrigIdx, int AnnIdx)>();
+
+        foreach (var pair in pairs)
+        {
+            if (usedOrig.Contains(pair.OrigIdx) || usedAnn.Contains(pair.AnnIdx)) continue;
+            usedOrig.Add(pair.OrigIdx);
+            usedAnn.Add(pair.AnnIdx);
+            matched.Add((pair.OrigIdx, pair.AnnIdx));
+        }
+        return matched;
     }
 
     public static SongLanguage DetectLanguage(List<LyricLine> lines)

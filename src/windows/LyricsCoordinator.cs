@@ -191,6 +191,11 @@ public sealed class LyricsCoordinator
 
         var targetKey = track.TrackKey;
         var preferredSource = Settings.PreferredLyricsSource;
+        var providerConfig = new LyricsTranslator.ProviderConfig(
+            Settings.ProviderPreset,
+            Settings.ApiBaseUrl,
+            Settings.ModelName,
+            Settings.ApiKey);
 
         _ = Task.Run(async () =>
         {
@@ -222,7 +227,7 @@ public sealed class LyricsCoordinator
                     }
                 }
 
-                var fetched = await LyricsFetcher.FetchBestLyricsAsync(track, preferredSource, cts.Token);
+                var fetched = await LyricsFetcher.FetchBestLyricsAsync(track, preferredSource, providerConfig, cts.Token);
                 if (cts.IsCancellationRequested || _loadedTrackKey != targetKey) return;
 
                 if (fetched is null)

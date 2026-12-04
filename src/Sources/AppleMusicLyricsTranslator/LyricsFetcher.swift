@@ -25,18 +25,228 @@ struct LyricSearchCandidate: Identifiable {
 }
 
 enum LyricsFetcher {
-    private static let maxDurationTolerance: TimeInterval = 18.0
+    private static let maxDurationTolerance: TimeInterval = 15.0
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 12
-        config.timeoutIntervalForResource = 20
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 18
         return URLSession(configuration: config)
     }()
 
+    // MARK: - Strict Matching Context
+
+    private struct TrackMatchContext {
+        let originalTitle: String
+        let originalArtist: String
+        let originalAlbum: String
+        let duration: TimeInterval
+        var validTitles: [String]
+        var validArtists: [String]
+
+        init(track: TrackInfo) {
+            let cleanTitle = LRCParser.normalizeQuery(track.name)
+            let cleanArtist = LRCParser.normalizeQuery(track.artist)
+            self.originalTitle = track.name
+            self.originalArtist = track.artist
+            self.originalAlbum = track.album
+            self.duration = track.duration
+            self.validTitles = Self.deduplicated([cleanTitle, track.name])
+            self.validArtists = Self.deduplicated([cleanArtist, track.artist])
+        }
+
+        mutating func addTitles(_ newTitles: [String]) {
+            var expanded: [String] = []
+            for t in newTitles {
+                let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                expanded.append(LRCParser.normalizeQuery(trimmed))
+                expanded.append(trimmed)
+            }
+            validTitles = Self.deduplicated(validTitles + expanded)
+        }
+
+        mutating func addArtists(_ newArtists: [String]) {
+            var expanded: [String] = []
+            for a in newArtists {
+                let trimmed = a.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                expanded.append(LRCParser.normalizeQuery(trimmed))
+                expanded.append(trimmed)
+            }
+            validArtists = Self.deduplicated(validArtists + expanded)
+        }
+
+        private static func deduplicated(_ items: [String]) -> [String] {
+            var seen = Set<String>()
+            var result: [String] = []
+            for item in items {
+                let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let key = normalizeKey(trimmed)
+                if !key.isEmpty && seen.insert(key).inserted {
+                    result.append(trimmed)
+                }
+            }
+            return result
+        }
+
+        func isUnwantedVariant(candidateTitle: String, candidateArtists: [String]) -> Bool {
+            let origLower = "\(originalTitle) \(originalAlbum)".lowercased()
+            let candLower = "\(candidateTitle) \(candidateArtists.joined(separator: " "))".lowercased()
+
+            let unwantedTokens = [
+                "instrumental", "off vocal", "off-vocal", "karaoke", "ringtone",
+                "marimba", "8-bit", "8 bit", "music box", "lullaby",
+                "伴奏", "纯音乐", "消音", "翻唱", "cover", "dj版", "dj remix", "メロディー"
+            ]
+            for token in unwantedTokens {
+                if candLower.contains(token) && !origLower.contains(token) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        func titleMatchScore(title: String, aliases: [String] = []) -> Double {
+            let candidateVariants = ([title] + aliases)
+                .flatMap { Self.splitBilingualSegments($0) + [LRCParser.normalizeQuery($0), $0] }
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+            var best = 0.0
+            for cand in candidateVariants {
+                for valid in validTitles {
+                    best = max(best, Self.similarityScore(cand, valid))
+                    if best >= 1.0 { return 1.0 }
+                }
+            }
+            return best
+        }
+
+        func artistMatchScore(artists: [String]) -> Double {
+            if validArtists.isEmpty { return 1.0 }
+            let joined = artists.joined(separator: " ")
+            let candidateVariants = artists + [joined]
+
+            var best = 0.0
+            for cand in candidateVariants {
+                for valid in validArtists {
+                    best = max(best, Self.similarityScore(cand, valid))
+                    if best >= 1.0 { return 1.0 }
+                }
+            }
+            return best
+        }
+
+        func durationDiff(from candidateDuration: TimeInterval?) -> TimeInterval {
+            guard duration > 10, let candDur = candidateDuration, candDur > 0 else { return 0 }
+            return abs(candDur - duration)
+        }
+
+        func isDurationAcceptable(_ candidateDuration: TimeInterval?, maxDiff: TimeInterval = LyricsFetcher.maxDurationTolerance) -> Bool {
+            guard duration > 10, let candDur = candidateDuration, candDur > 0 else { return true }
+            return abs(candDur - duration) <= maxDiff
+        }
+
+        static func normalizeKey(_ raw: String) -> String {
+            var s = raw.precomposedStringWithCompatibilityMapping
+            if let simplified = s.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) {
+                s = simplified
+            }
+            s = s.lowercased()
+            let filtered = s.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+            return String(String.UnicodeScalarView(filtered))
+        }
+
+        static func wordTokens(_ raw: String) -> Set<String> {
+            var s = raw.precomposedStringWithCompatibilityMapping
+            if let simplified = s.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) {
+                s = simplified
+            }
+            s = s.lowercased()
+            let parts = s.components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+            return Set(parts)
+        }
+
+        static func similarityScore(_ a: String, _ b: String) -> Double {
+            let ka = normalizeKey(a)
+            let kb = normalizeKey(b)
+            guard !ka.isEmpty, !kb.isEmpty else { return 0.0 }
+            if ka == kb { return 1.0 }
+
+            let shorter = min(ka.count, kb.count)
+            let longer = max(ka.count, kb.count)
+            let hasNonLatin = containsCJKOrKanaOrHangul(ka) || containsCJKOrKanaOrHangul(kb)
+
+            // Substring match when meaningful length
+            let minSubLen = hasNonLatin ? 2 : 4
+            if shorter >= minSubLen && (ka.contains(kb) || kb.contains(ka)) {
+                let ratio = Double(shorter) / Double(longer)
+                return 0.72 + 0.23 * ratio
+            }
+
+            // Word-token Jaccard overlap for Latin/English titles
+            let ta = wordTokens(a)
+            let tb = wordTokens(b)
+            if ta.count >= 2 && tb.count >= 2 {
+                let inter = ta.intersection(tb).count
+                let union = ta.union(tb).count
+                if union > 0 {
+                    let jaccard = Double(inter) / Double(union)
+                    if jaccard >= 0.6 {
+                        return 0.78 * jaccard
+                    }
+                }
+            }
+
+            // Character bigram overlap for CJK/Kana/Hangul slight variations (e.g. 老人と海 vs 老人ト海)
+            if hasNonLatin && shorter >= 2 {
+                let ca = Array(ka)
+                let cb = Array(kb)
+                let setA = Set(ca)
+                let setB = Set(cb)
+                let overlap = Double(setA.intersection(setB).count) / Double(max(1, setA.union(setB).count))
+                if overlap >= 0.65 {
+                    return 0.75 * overlap
+                }
+            }
+
+            return 0.0
+        }
+
+        static func containsCJKOrKanaOrHangul(_ s: String) -> Bool {
+            for scalar in s.unicodeScalars {
+                let v = scalar.value
+                if (0x3040...0x30FF).contains(v) || (0x4E00...0x9FFF).contains(v) ||
+                   (0x3400...0x4DBF).contains(v) || (0xAC00...0xD7AF).contains(v) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        static func splitBilingualSegments(_ text: String) -> [String] {
+            var segments: [String] = []
+            let separators = [" - ", " / ", " | ", "（", "("]
+            for sep in separators {
+                if text.contains(sep) {
+                    let parts = text.components(separatedBy: sep)
+                        .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " ()（）[]【】")) }
+                        .filter { !$0.isEmpty }
+                    segments.append(contentsOf: parts)
+                }
+            }
+            return segments
+        }
+    }
+
+    // MARK: - Public Entry Points
+
     static func fetchBestLyrics(
         for track: TrackInfo,
-        preferredSource: PreferredLyricsSource = .neteaseFirst
+        preferredSource: PreferredLyricsSource = .neteaseFirst,
+        providerConfig: LyricsTranslator.ProviderConfig? = nil
     ) async -> FetchedLyrics? {
         // 1. Check embedded lyrics in Apple Music if synced
         let embedded = track.embeddedLyrics.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -55,21 +265,109 @@ enum LyricsFetcher {
             }
         }
 
-        // 2. Online sources ordered by user preference
+        var ctx = TrackMatchContext(track: track)
+
+        // 2. Enrich artist aliases from NetEase (e.g. "Yorushika" -> "ヨルシカ", "夜鹿")
+        if !ctx.originalArtist.isEmpty {
+            let artistAliases = await fetchNetEaseArtistAliases(artist: LRCParser.normalizeQuery(ctx.originalArtist))
+            ctx.addArtists(artistAliases)
+        }
+
         switch preferredSource {
         case .neteaseFirst:
-            if let netease = await fetchFromNetEase(track: track) {
+            // 2a. Fast direct NetEase attempt with strict title + artist + duration verification
+            if let netease = await fetchFromNetEase(ctx: ctx) {
                 return netease
             }
-            if let lrclib = await fetchFromLRCLIB(track: track) {
-                return lrclib
+
+            // 2b. Cross-region iTunes resolution (e.g. "The Old Man and the Sea" -> "老人と海 | ヨルシカ")
+            let itunesAliases = await resolveAliasesViaITunes(ctx: ctx)
+            if !itunesAliases.titles.isEmpty || !itunesAliases.artists.isEmpty {
+                ctx.addTitles(itunesAliases.titles)
+                ctx.addArtists(itunesAliases.artists)
+                if let netease = await fetchFromNetEase(ctx: ctx, prioritizedQueries: itunesAliases.queries) {
+                    return netease
+                }
             }
+
+            // 2c. Query LRCLIB; if LRCLIB returns a bilingual title (e.g. "老人と海 - The Old Man and the Sea"),
+            // try NetEase once more with the native segment to get built-in tlyric, else return verified LRCLIB
+            let lrcCandidate = await fetchBestLRCLIBMatch(ctx: ctx)
+            if let lrcCandidate {
+                let nativeHints = TrackMatchContext.splitBilingualSegments(lrcCandidate.trackName)
+                    .filter { TrackMatchContext.containsCJKOrKanaOrHangul($0) }
+                if !nativeHints.isEmpty {
+                    ctx.addTitles(nativeHints)
+                    let hintArtist = ctx.validArtists.first(where: { TrackMatchContext.containsCJKOrKanaOrHangul($0) })
+                        ?? LRCParser.normalizeQuery(ctx.originalArtist)
+                    let queries = nativeHints.map { "\($0) \(hintArtist)".trimmingCharacters(in: .whitespaces) }
+                    if let netease = await fetchFromNetEase(ctx: ctx, prioritizedQueries: queries) {
+                        return netease
+                    }
+                }
+            }
+
+            // 2d. Last-resort LLM native title resolver (still strictly verified by artist + title + duration!)
+            if let config = providerConfig {
+                let llmAliases = await LyricsTranslator.resolveNativeAliases(
+                    trackTitle: LRCParser.normalizeQuery(ctx.originalTitle),
+                    artist: LRCParser.normalizeQuery(ctx.originalArtist),
+                    config: config
+                )
+                if !llmAliases.titles.isEmpty || !llmAliases.artists.isEmpty {
+                    ctx.addTitles(llmAliases.titles)
+                    ctx.addArtists(llmAliases.artists)
+                    let targetArtist = llmAliases.artists.first
+                        ?? ctx.validArtists.first(where: { TrackMatchContext.containsCJKOrKanaOrHangul($0) })
+                        ?? LRCParser.normalizeQuery(ctx.originalArtist)
+                    let llmQueries = llmAliases.titles.prefix(2).map { "\($0) \(targetArtist)".trimmingCharacters(in: .whitespaces) }
+                    if let netease = await fetchFromNetEase(ctx: ctx, prioritizedQueries: llmQueries) {
+                        return netease
+                    }
+                }
+            }
+
+            // 2e. Fallback to verified LRCLIB match
+            if let lrcCandidate {
+                return lrcCandidate.fetched
+            }
+
         case .lrclibFirst:
-            if let lrclib = await fetchFromLRCLIB(track: track) {
-                return lrclib
+            if let lrc = await fetchBestLRCLIBMatch(ctx: ctx) {
+                return lrc.fetched
             }
-            if let netease = await fetchFromNetEase(track: track) {
+            if let netease = await fetchFromNetEase(ctx: ctx) {
                 return netease
+            }
+            let itunesAliases = await resolveAliasesViaITunes(ctx: ctx)
+            if !itunesAliases.titles.isEmpty || !itunesAliases.artists.isEmpty {
+                ctx.addTitles(itunesAliases.titles)
+                ctx.addArtists(itunesAliases.artists)
+                if let lrc = await fetchBestLRCLIBMatch(ctx: ctx) {
+                    return lrc.fetched
+                }
+                if let netease = await fetchFromNetEase(ctx: ctx, prioritizedQueries: itunesAliases.queries) {
+                    return netease
+                }
+            }
+            if let config = providerConfig {
+                let llmAliases = await LyricsTranslator.resolveNativeAliases(
+                    trackTitle: LRCParser.normalizeQuery(ctx.originalTitle),
+                    artist: LRCParser.normalizeQuery(ctx.originalArtist),
+                    config: config
+                )
+                if !llmAliases.titles.isEmpty || !llmAliases.artists.isEmpty {
+                    ctx.addTitles(llmAliases.titles)
+                    ctx.addArtists(llmAliases.artists)
+                    let targetArtist = llmAliases.artists.first ?? LRCParser.normalizeQuery(ctx.originalArtist)
+                    let llmQueries = llmAliases.titles.prefix(2).map { "\($0) \(targetArtist)".trimmingCharacters(in: .whitespaces) }
+                    if let netease = await fetchFromNetEase(ctx: ctx, prioritizedQueries: llmQueries) {
+                        return netease
+                    }
+                    if let lrc = await fetchBestLRCLIBMatch(ctx: ctx) {
+                        return lrc.fetched
+                    }
+                }
             }
         }
 
@@ -119,6 +417,101 @@ enum LyricsFetcher {
         return results
     }
 
+    // MARK: - Cross-Region iTunes Storefront Alias Resolution
+
+    private struct ITunesSearchResponse: Decodable {
+        struct Item: Decodable {
+            let trackId: Int?
+            let trackName: String?
+            let artistName: String?
+            let trackTimeMillis: Double?
+        }
+        let results: [Item]?
+    }
+
+    private static func resolveAliasesViaITunes(
+        ctx: TrackMatchContext
+    ) async -> (titles: [String], artists: [String], queries: [String]) {
+        let cleanTitle = LRCParser.normalizeQuery(ctx.originalTitle)
+        let cleanArtist = LRCParser.normalizeQuery(ctx.originalArtist)
+        guard !cleanTitle.isEmpty else { return ([], [], []) }
+
+        let searchTerm = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
+        let storefronts = ["jp", "kr", "cn"]
+
+        var resolvedTitles: [String] = []
+        var resolvedArtists: [String] = []
+        var queries: [String] = []
+
+        for country in storefronts {
+            guard var comps = URLComponents(string: "https://itunes.apple.com/search") else { continue }
+            comps.queryItems = [
+                URLQueryItem(name: "term", value: searchTerm),
+                URLQueryItem(name: "entity", value: "song"),
+                URLQueryItem(name: "limit", value: "10"),
+                URLQueryItem(name: "country", value: country)
+            ]
+            guard let url = comps.url,
+                  let resp = await fetchJSON(ITunesSearchResponse.self, url: url),
+                  let items = resp.results, !items.isEmpty else {
+                continue
+            }
+
+            let candidates = items.filter { item in
+                guard let tName = item.trackName, !tName.isEmpty else { return false }
+                let aName = item.artistName ?? ""
+                if ctx.isUnwantedVariant(candidateTitle: tName, candidateArtists: [aName]) { return false }
+                let dur = item.trackTimeMillis.map { $0 / 1000.0 }
+                return ctx.isDurationAcceptable(dur, maxDiff: 5.5)
+            }.sorted { lhs, rhs in
+                let lDiff = ctx.durationDiff(from: lhs.trackTimeMillis.map { $0 / 1000.0 })
+                let rDiff = ctx.durationDiff(from: rhs.trackTimeMillis.map { $0 / 1000.0 })
+                return lDiff < rDiff
+            }
+
+            for item in candidates.prefix(3) {
+                guard let tName = item.trackName, let aName = item.artistName else { continue }
+                let cleanResolvedTitle = LRCParser.normalizeQuery(tName)
+                let cleanResolvedArtist = LRCParser.normalizeQuery(aName)
+
+                // Verify artist identity either via known NetEase artist aliases OR via Apple US storefront trackId lookup
+                var verified = ctx.artistMatchScore(artists: [cleanResolvedArtist, aName]) >= 0.6
+                if !verified, let tid = item.trackId {
+                    verified = await verifyITunesTrackId(trackId: tid, ctx: ctx)
+                }
+                guard verified else { continue }
+
+                // Accept if it yields a genuinely different localized title or artist (especially native CJK/Kana/Hangul)
+                let titleChanged = TrackMatchContext.normalizeKey(cleanResolvedTitle) != TrackMatchContext.normalizeKey(cleanTitle)
+                let artistChanged = TrackMatchContext.normalizeKey(cleanResolvedArtist) != TrackMatchContext.normalizeKey(cleanArtist)
+                if titleChanged || artistChanged {
+                    resolvedTitles.append(cleanResolvedTitle)
+                    resolvedArtists.append(cleanResolvedArtist)
+                    queries.append("\(cleanResolvedTitle) \(cleanResolvedArtist)".trimmingCharacters(in: .whitespaces))
+                    return (resolvedTitles, resolvedArtists, queries)
+                }
+            }
+        }
+
+        return (resolvedTitles, resolvedArtists, queries)
+    }
+
+    private static func verifyITunesTrackId(trackId: Int, ctx: TrackMatchContext) async -> Bool {
+        for country in ["us", "cn"] {
+            guard let url = URL(string: "https://itunes.apple.com/lookup?id=\(trackId)&country=\(country)"),
+                  let resp = await fetchJSON(ITunesSearchResponse.self, url: url),
+                  let first = resp.results?.first else {
+                continue
+            }
+            let tName = first.trackName ?? ""
+            let aName = first.artistName ?? ""
+            if ctx.titleMatchScore(title: tName) >= 0.65 && ctx.artistMatchScore(artists: [aName]) >= 0.6 {
+                return true
+            }
+        }
+        return false
+    }
+
     // MARK: - LRCLIB
 
     private struct LRCLIBRecord: Decodable {
@@ -133,39 +526,44 @@ enum LyricsFetcher {
         let syncedLyrics: String?
     }
 
-    private static func fetchFromLRCLIB(track: TrackInfo) async -> FetchedLyrics? {
-        let cleanTitle = LRCParser.normalizeQuery(track.name)
-        let cleanArtist = LRCParser.normalizeQuery(track.artist)
-        let cleanAlbum = LRCParser.normalizeQuery(track.album)
+    private static func fetchBestLRCLIBMatch(
+        ctx: TrackMatchContext
+    ) async -> (fetched: FetchedLyrics, trackName: String)? {
+        let cleanTitle = LRCParser.normalizeQuery(ctx.originalTitle)
+        let cleanArtist = LRCParser.normalizeQuery(ctx.originalArtist)
+        let cleanAlbum = LRCParser.normalizeQuery(ctx.originalAlbum)
 
-        // Try /api/get first when duration is valid
-        if track.duration > 10, !cleanTitle.isEmpty, !cleanArtist.isEmpty {
+        // 1. Try /api/get first when duration is valid
+        if ctx.duration > 10, !cleanTitle.isEmpty, !cleanArtist.isEmpty {
             var comps = URLComponents(string: "https://lrclib.net/api/get")!
             comps.queryItems = [
                 URLQueryItem(name: "track_name", value: cleanTitle),
                 URLQueryItem(name: "artist_name", value: cleanArtist),
                 URLQueryItem(name: "album_name", value: cleanAlbum),
-                URLQueryItem(name: "duration", value: String(Int(round(track.duration))))
+                URLQueryItem(name: "duration", value: String(Int(round(ctx.duration))))
             ]
             if let url = comps.url, let record = await fetchJSON(LRCLIBRecord.self, url: url) {
                 if let fetched = convertLRCLIBRecord(record) {
-                    return fetched
+                    return (fetched, record.trackName ?? record.name ?? cleanTitle)
                 }
             }
         }
 
-        // Fallback to /api/search
-        let candidates = await searchLRCLIB(trackName: cleanTitle, artistName: cleanArtist, genericQuery: nil)
-        if let best = pickBestLRCLIBRecord(candidates, targetDuration: track.duration),
-           let fetched = convertLRCLIBRecord(best) {
-            return fetched
+        // 2. Search across original and resolved titles
+        var collected: [LRCLIBRecord] = []
+        let primaryArtist = ctx.validArtists.first ?? cleanArtist
+        for title in ctx.validTitles.prefix(3) {
+            let exact = await searchLRCLIB(trackName: title, artistName: primaryArtist, genericQuery: nil)
+            collected.append(contentsOf: exact)
+            if collected.isEmpty {
+                let broad = await searchLRCLIB(trackName: nil, artistName: nil, genericQuery: "\(title) \(primaryArtist)")
+                collected.append(contentsOf: broad)
+            }
         }
 
-        // Broader search using q=title artist
-        let broad = await searchLRCLIB(trackName: nil, artistName: nil, genericQuery: "\(cleanTitle) \(cleanArtist)")
-        if let bestBroad = pickBestLRCLIBRecord(broad, targetDuration: track.duration),
-           let fetched = convertLRCLIBRecord(bestBroad) {
-            return fetched
+        if let best = pickBestLRCLIBRecord(collected, ctx: ctx),
+           let fetched = convertLRCLIBRecord(best) {
+            return (fetched, best.trackName ?? best.name ?? cleanTitle)
         }
         return nil
     }
@@ -185,33 +583,27 @@ enum LyricsFetcher {
         return await fetchJSON([LRCLIBRecord].self, url: url) ?? []
     }
 
-    private static func pickBestLRCLIBRecord(_ records: [LRCLIBRecord], targetDuration: TimeInterval) -> LRCLIBRecord? {
-        let nonEmpty = records.filter {
-            !($0.syncedLyrics ?? "").isEmpty || !($0.plainLyrics ?? "").isEmpty
-        }
-        guard !nonEmpty.isEmpty else { return nil }
+    private static func pickBestLRCLIBRecord(_ records: [LRCLIBRecord], ctx: TrackMatchContext) -> LRCLIBRecord? {
+        var scored: [(record: LRCLIBRecord, score: Double)] = []
+        for record in records {
+            guard !(record.syncedLyrics ?? "").isEmpty || !(record.plainLyrics ?? "").isEmpty else { continue }
+            guard record.instrumental != true else { continue }
 
-        let pool: [LRCLIBRecord]
-        if targetDuration > 10 {
-            let withinTolerance = nonEmpty.filter { record in
-                guard let dur = record.duration, dur > 0 else { return true }
-                return abs(dur - targetDuration) <= maxDurationTolerance
-            }
-            // Reject obviously mismatched Live/Remix versions when duration metadata is present
-            guard !withinTolerance.isEmpty else { return nil }
-            pool = withinTolerance
-        } else {
-            pool = nonEmpty
-        }
+            let title = record.trackName ?? record.name ?? ""
+            let artist = record.artistName ?? ""
+            guard !ctx.isUnwantedVariant(candidateTitle: title, candidateArtists: [artist]) else { continue }
+            guard ctx.isDurationAcceptable(record.duration) else { continue }
 
-        return pool.min { lhs, rhs in
-            let lSynced = !(lhs.syncedLyrics ?? "").isEmpty
-            let rSynced = !(rhs.syncedLyrics ?? "").isEmpty
-            if lSynced != rSynced { return lSynced }
-            let lDiff = abs((lhs.duration ?? targetDuration) - targetDuration)
-            let rDiff = abs((rhs.duration ?? targetDuration) - targetDuration)
-            return lDiff < rDiff
+            let tScore = ctx.titleMatchScore(title: title)
+            let aScore = ctx.artistMatchScore(artists: [artist])
+            guard tScore >= 0.6 && aScore >= 0.55 else { continue }
+
+            let syncedBonus = !(record.syncedLyrics ?? "").isEmpty ? 3.0 : 0.0
+            let durPenalty = ctx.durationDiff(from: record.duration) / 10.0
+            let total = syncedBonus + tScore * 2.0 + aScore * 1.5 - durPenalty
+            scored.append((record, total))
         }
+        return scored.max(by: { $0.score < $1.score })?.record
     }
 
     private static func convertLRCLIBRecord(_ record: LRCLIBRecord) -> FetchedLyrics? {
@@ -248,6 +640,19 @@ enum LyricsFetcher {
 
     // MARK: - NetEase Cloud Music
 
+    private struct NetEaseArtistSearchResponse: Decodable {
+        struct Result: Decodable {
+            struct Artist: Decodable {
+                let id: Int
+                let name: String?
+                let alias: [String]?
+                let trans: String?
+            }
+            let artists: [Artist]?
+        }
+        let result: Result?
+    }
+
     private struct NetEaseSearchResponse: Decodable {
         struct Result: Decodable {
             struct Song: Decodable {
@@ -258,6 +663,8 @@ enum LyricsFetcher {
                 let duration: Int?
                 let artists: [Artist]?
                 let album: Album?
+                let alias: [String]?
+                let transNames: [String]?
             }
             let songs: [Song]?
         }
@@ -279,54 +686,122 @@ enum LyricsFetcher {
         let romajiLRC: String?
     }
 
-    private static func fetchFromNetEase(track: TrackInfo) async -> FetchedLyrics? {
-        let query = "\(LRCParser.normalizeQuery(track.name)) \(LRCParser.normalizeQuery(track.artist))"
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return nil }
+    private static func fetchNetEaseArtistAliases(artist: String) async -> [String] {
+        let trimmed = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var comps = URLComponents(string: "https://music.163.com/api/search/get") else {
+            return []
+        }
+        comps.queryItems = [
+            URLQueryItem(name: "s", value: trimmed),
+            URLQueryItem(name: "type", value: "100"),
+            URLQueryItem(name: "limit", value: "3")
+        ]
+        guard let url = comps.url,
+              let res = await fetchJSON(NetEaseArtistSearchResponse.self, url: url, headers: ["User-Agent": "Mozilla/5.0"]),
+              let artists = res.result?.artists, !artists.isEmpty else {
+            return []
+        }
 
-        let candidates = await searchNetEaseSongs(query: query, limit: 8)
-        guard !candidates.isEmpty else { return nil }
-
-        let filtered: [NetEaseSearchResponse.Result.Song]
-        if track.duration > 10 {
-            let within = candidates.filter { song in
-                guard let ms = song.duration, ms > 0 else { return true }
-                return abs(Double(ms) / 1000.0 - track.duration) <= maxDurationTolerance
+        let targetKey = TrackMatchContext.normalizeKey(trimmed)
+        for item in artists {
+            let names = ([item.name, item.trans].compactMap { $0 }) + (item.alias ?? [])
+            let directMatch = names.contains { name in
+                let k = TrackMatchContext.normalizeKey(name)
+                return !k.isEmpty && (k == targetKey || k.contains(targetKey) || targetKey.contains(k))
             }
-            guard !within.isEmpty else { return nil }
-            filtered = within
+            // NetEase's top artist result for romanized Japanese/Chinese names (e.g. "Kenshi Yonezu" -> "米津玄師")
+            if directMatch || (item.id == artists.first?.id && !TrackMatchContext.containsCJKOrKanaOrHangul(trimmed)) {
+                return names.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            }
+        }
+        return []
+    }
+
+    private static func fetchFromNetEase(
+        ctx: TrackMatchContext,
+        prioritizedQueries: [String]? = nil
+    ) async -> FetchedLyrics? {
+        let queries: [String]
+        if let prioritizedQueries, !prioritizedQueries.isEmpty {
+            queries = prioritizedQueries
         } else {
-            filtered = candidates
+            let cleanTitle = LRCParser.normalizeQuery(ctx.originalTitle)
+            let cleanArtist = LRCParser.normalizeQuery(ctx.originalArtist)
+            var list: [String] = []
+            if !cleanTitle.isEmpty {
+                list.append("\(cleanTitle) \(cleanArtist)".trimmingCharacters(in: .whitespaces))
+                if let nativeArtist = ctx.validArtists.first(where: {
+                    TrackMatchContext.normalizeKey($0) != TrackMatchContext.normalizeKey(cleanArtist)
+                }) {
+                    list.append("\(cleanTitle) \(nativeArtist)".trimmingCharacters(in: .whitespaces))
+                }
+            }
+            queries = list
         }
 
-        let sorted = filtered.sorted { lhs, rhs in
-            let lDur = Double(lhs.duration ?? 0) / 1000.0
-            let rDur = Double(rhs.duration ?? 0) / 1000.0
-            return abs(lDur - track.duration) < abs(rDur - track.duration)
+        var scoredSongs: [(song: NetEaseSearchResponse.Result.Song, score: Double)] = []
+        var seenIds = Set<Int>()
+
+        for q in queries where !q.isEmpty {
+            let candidates = await searchNetEaseSongs(query: q, limit: 10)
+            for song in candidates where seenIds.insert(song.id).inserted {
+                let songArtists = song.artists?.compactMap(\.name) ?? []
+                guard !ctx.isUnwantedVariant(candidateTitle: song.name, candidateArtists: songArtists) else { continue }
+
+                let durSeconds = song.duration.map { Double($0) / 1000.0 }
+                guard ctx.isDurationAcceptable(durSeconds) else { continue }
+
+                let allAliases = (song.alias ?? []) + (song.transNames ?? [])
+                let tScore = ctx.titleMatchScore(title: song.name, aliases: allAliases)
+                let aScore = ctx.artistMatchScore(artists: songArtists)
+
+                // Strict gate: MUST match BOTH title AND artist (prevents wrong songs by same artist!)
+                guard tScore >= 0.6 && aScore >= 0.55 else { continue }
+
+                let durPenalty = ctx.durationDiff(from: durSeconds) / 10.0
+                let score = tScore * 2.5 + aScore * 1.8 - durPenalty
+                scoredSongs.append((song, score))
+            }
+            if scoredSongs.contains(where: { $0.score >= 3.8 }) {
+                break
+            }
         }
 
-        for song in sorted.prefix(3) {
-            if let bundle = await fetchNetEaseLyricBundle(songId: song.id) {
+        let ranked = scoredSongs.sorted { $0.score > $1.score }
+        var bestSyncedWithoutTrans: FetchedLyrics?
+        var bestPlain: FetchedLyrics?
+
+        for entry in ranked.prefix(4) {
+            if let bundle = await fetchNetEaseLyricBundle(songId: entry.song.id) {
                 let parsed = LRCParser.parse(bundle.rawLRC)
-                if !parsed.lines.isEmpty {
-                    let merged = LRCParser.mergeAnnotations(
-                        into: parsed.lines,
-                        translatedLRC: bundle.translatedLRC,
-                        romajiLRC: bundle.romajiLRC
-                    )
-                    return FetchedLyrics(
-                        rawText: bundle.rawLRC,
-                        translatedRawText: bundle.translatedLRC,
-                        romajiRawText: bundle.romajiLRC,
-                        source: .netease,
-                        isSynced: parsed.isSynced,
-                        hasBuiltInTranslation: merged.hasTranslation,
-                        lines: merged.lines
-                    )
+                guard !parsed.lines.isEmpty else { continue }
+                let merged = LRCParser.mergeAnnotations(
+                    into: parsed.lines,
+                    translatedLRC: bundle.translatedLRC,
+                    romajiLRC: bundle.romajiLRC
+                )
+                let fetched = FetchedLyrics(
+                    rawText: bundle.rawLRC,
+                    translatedRawText: bundle.translatedLRC,
+                    romajiRawText: bundle.romajiLRC,
+                    source: .netease,
+                    isSynced: parsed.isSynced,
+                    hasBuiltInTranslation: merged.hasTranslation,
+                    lines: merged.lines
+                )
+                if fetched.isSynced && fetched.hasBuiltInTranslation {
+                    return fetched
+                }
+                if fetched.isSynced && bestSyncedWithoutTrans == nil {
+                    bestSyncedWithoutTrans = fetched
+                } else if bestPlain == nil {
+                    bestPlain = fetched
                 }
             }
         }
-        return nil
+
+        return bestSyncedWithoutTrans ?? bestPlain
     }
 
     private static func searchNetEaseCandidates(query: String) async -> [LyricSearchCandidate] {
@@ -341,9 +816,15 @@ enum LyricsFetcher {
                     translatedLRC: bundle.translatedLRC,
                     romajiLRC: bundle.romajiLRC
                 )
+                let aliasSuffix: String
+                if let firstTrans = (song.transNames?.first ?? song.alias?.first), !firstTrans.isEmpty {
+                    aliasSuffix = " (\(firstTrans))"
+                } else {
+                    aliasSuffix = ""
+                }
                 output.append(LyricSearchCandidate(
                     id: "netease-\(song.id)",
-                    title: song.name,
+                    title: "\(song.name)\(aliasSuffix)",
                     artist: song.artists?.compactMap(\.name).joined(separator: ", ") ?? "",
                     album: song.album?.name ?? "",
                     duration: song.duration.map { Double($0) / 1000.0 },
@@ -395,7 +876,7 @@ enum LyricsFetcher {
 
     private static func fetchJSON<T: Decodable>(_ type: T.Type, url: URL, headers: [String: String] = [:]) async -> T? {
         var request = URLRequest(url: url)
-        request.setValue("AppleMusicLyricsTranslator/1.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("AppleMusicLyricsTranslator/1.2", forHTTPHeaderField: "User-Agent")
         for (k, v) in headers {
             request.setValue(v, forHTTPHeaderField: k)
         }

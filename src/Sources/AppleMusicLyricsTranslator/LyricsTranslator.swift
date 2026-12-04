@@ -221,6 +221,75 @@ enum LyricsTranslator {
         return "连接成功 (\(ms)ms)"
     }
 
+    /// Last-resort cross-language title/artist alias lookup via LLM when storefront & artist APIs miss.
+    static func resolveNativeAliases(
+        trackTitle: String,
+        artist: String,
+        config: ProviderConfig
+    ) async -> (titles: [String], artists: [String]) {
+        if config.preset.requiresAPIKey && config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return ([], [])
+        }
+
+        let systemPrompt = """
+        你是一位精通中日韩欧美流行音乐曲库的元数据专家。
+        用户提供在 Apple Music/Spotify 中显示的歌名与歌手（可能是英文译名或罗马音），请推断该歌曲在原发行语种（日文/韩文/中文）以及网易云音乐中可能使用的官方歌名与歌手名。
+        严格只输出一个 JSON 对象，不要包含任何解释：
+        {"titles": ["原语种官方歌名", "常见中文译名(如有)"], "artists": ["原语种歌手名"]}
+        若不确定或本身已是原语种英文歌，请返回空数组 {"titles": [], "artists": []}，切勿胡编。
+        """
+
+        let userPrompt = "歌名：\(trackTitle)\n歌手：\(artist)"
+
+        do {
+            let rawText: String
+            switch config.preset {
+            case .gemini:
+                rawText = try await callGemini(systemPrompt: systemPrompt, userPrompt: userPrompt, config: config)
+            case .openai, .deepseek, .customOpenAI:
+                rawText = try await callOpenAICompatible(systemPrompt: systemPrompt, userPrompt: userPrompt, config: config)
+            case .ollama:
+                rawText = try await callOllama(systemPrompt: systemPrompt, userPrompt: userPrompt, config: config)
+            }
+
+            let cleaned = extractJSONObjectString(from: rawText)
+            guard let data = cleaned.data(using: .utf8) else { return ([], []) }
+
+            struct AliasResponse: Decodable {
+                let titles: [String]?
+                let artists: [String]?
+            }
+
+            let decoded = try JSONDecoder().decode(AliasResponse.self, from: data)
+            let titles = (decoded.titles ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let artists = (decoded.artists ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return (titles, artists)
+        } catch {
+            return ([], [])
+        }
+    }
+
+    private static func extractJSONObjectString(from raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("```") {
+            if let firstNewline = s.firstIndex(of: "\n") {
+                s = String(s[s.index(after: firstNewline)...])
+            }
+            if let lastFence = s.range(of: "```", options: .backwards) {
+                s = String(s[..<lastFence.lowerBound])
+            }
+            s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let start = s.firstIndex(of: "{"), let end = s.lastIndex(of: "}"), start <= end {
+            return String(s[start...end])
+        }
+        return s
+    }
+
     private static func translateBatch(
         _ lines: [LyricLine],
         trackTitle: String,

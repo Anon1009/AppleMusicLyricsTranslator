@@ -183,6 +183,12 @@ final class LyricsCoordinator: ObservableObject {
 
         let targetKey = track.trackKey
         let preferredSource = settings.preferredLyricsSource
+        let providerConfig = LyricsTranslator.ProviderConfig(
+            preset: settings.providerPreset,
+            baseURL: settings.apiBaseURL,
+            model: settings.modelName,
+            apiKey: settings.apiKey
+        )
 
         activeLoadTask = Task { [weak self] in
             guard let self else { return }
@@ -218,7 +224,8 @@ final class LyricsCoordinator: ObservableObject {
 
             guard let fetched = await LyricsFetcher.fetchBestLyrics(
                 for: track,
-                preferredSource: preferredSource
+                preferredSource: preferredSource,
+                providerConfig: providerConfig
             ) else {
                 if !Task.isCancelled && self.loadedTrackKey == targetKey {
                     self.status = .notFound("未找到匹配歌词（可点击菜单手动搜词/导入）")

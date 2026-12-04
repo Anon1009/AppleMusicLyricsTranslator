@@ -136,47 +136,33 @@
                 </Grid>
             </Grid>
 
-            <!-- Top Overlay Toolbar (Always-visible subtle Close button + Hover tools) -->
-            <Grid VerticalAlignment="Top" Margin="14,8,12,0" Panel.ZIndex="10">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-
-                <TextBlock x:Name="StatusBadgeText"
-                           Grid.Column="0"
-                           Text=""
-                           FontSize="10"
-                           FontWeight="Medium"
-                           Foreground="#A6FFFFFF"
-                           TextTrimming="CharacterEllipsis"
-                           VerticalAlignment="Center"
-                           Visibility="Collapsed"
-                           IsHitTestVisible="False" />
-
-                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <StackPanel x:Name="HoverButtonsPanel" Orientation="Horizontal" Visibility="Collapsed">
-                        <Button Content="🔓"
-                                Style="{StaticResource ToolbarIconButton}"
-                                ToolTip="锁定鼠标穿透（Ctrl+Shift+K 或托盘解锁）"
-                                Click="LockButton_Click" />
-                        <Button Content="⚙"
-                                Style="{StaticResource ToolbarIconButton}"
-                                ToolTip="打开设置 / 搜词"
-                                Click="SettingsButton_Click" />
-                        <Button Content="⏻"
-                                Style="{StaticResource ToolbarIconButton}"
-                                ToolTip="退出软件"
-                                Click="QuitButton_Click" />
-                    </StackPanel>
-                    <Button x:Name="HideButton"
-                            Content="✕"
+            <!-- Top-Right Overlay Toolbar (Always-visible subtle Close button + Hover tools) -->
+            <StackPanel Orientation="Horizontal"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Top"
+                        Margin="0,8,12,0"
+                        Panel.ZIndex="10">
+                <StackPanel x:Name="HoverButtonsPanel" Orientation="Horizontal" Visibility="Collapsed">
+                    <Button Content="🔓"
                             Style="{StaticResource ToolbarIconButton}"
-                            Opacity="0.4"
-                            ToolTip="隐藏悬浮窗（Ctrl+Shift+L 或托盘重新打开）"
-                            Click="HideButton_Click" />
+                            ToolTip="锁定鼠标穿透（Ctrl+Shift+K 或托盘解锁）"
+                            Click="LockButton_Click" />
+                    <Button Content="⚙"
+                            Style="{StaticResource ToolbarIconButton}"
+                            ToolTip="打开设置 / 搜词"
+                            Click="SettingsButton_Click" />
+                    <Button Content="⏻"
+                            Style="{StaticResource ToolbarIconButton}"
+                            ToolTip="退出软件"
+                            Click="QuitButton_Click" />
                 </StackPanel>
-            </Grid>
+                <Button x:Name="HideButton"
+                        Content="✕"
+                        Style="{StaticResource ToolbarIconButton}"
+                        Opacity="0.4"
+                        ToolTip="隐藏悬浮窗（Ctrl+Shift+L 或托盘重新打开）"
+                        Click="HideButton_Click" />
+            </StackPanel>
 
             <!-- Subtle Bottom-Right Resize Grip Hint on Hover -->
             <TextBlock x:Name="ResizeHintText"
