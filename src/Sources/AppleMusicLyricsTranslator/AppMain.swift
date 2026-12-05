@@ -75,10 +75,20 @@ final class AppContainer: ObservableObject {
         let view = SettingsView(settings: settings, coordinator: coordinator, vm: settingsVM)
         let hosting = NSHostingController(rootView: view)
         let window = NSWindow(contentViewController: hosting)
-        window.title = "Apple Music 歌词翻译 — 设置"
-        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.title = settingsVM.currentPaneTitle
+        // macOS Settings HIG: dim/disable minimize & maximize buttons
+        window.styleMask = [.titled, .closable]
         window.isReleasedWhenClosed = false
         window.center()
+
+        settingsVM.$selectedTab
+            .receive(on: RunLoop.main)
+            .sink { [weak window, weak settingsVM] _ in
+                if let title = settingsVM?.currentPaneTitle {
+                    window?.title = title
+                }
+            }
+            .store(in: &cancellables)
 
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)

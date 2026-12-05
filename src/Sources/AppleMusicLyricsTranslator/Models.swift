@@ -256,6 +256,7 @@ final class AppSettings: ObservableObject {
     @AppStorage("preferredLyricsSource") var preferredLyricsSourceRaw: String = PreferredLyricsSource.neteaseFirst.rawValue
     @AppStorage("preferBuiltInTranslation") var preferBuiltInTranslation: Bool = true
     @AppStorage("showTranslation") var showTranslation: Bool = true
+    @AppStorage("showPlaybackControls") var showPlaybackControls: Bool = true
     @AppStorage("showFloatingWindow") var showFloatingWindow: Bool = true
     @AppStorage("clickThroughLocked") var clickThroughLocked: Bool = false
     @AppStorage("autoHideWhenPaused") var autoHideWhenPaused: Bool = false

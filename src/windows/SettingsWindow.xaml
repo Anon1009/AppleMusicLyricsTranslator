@@ -89,6 +89,7 @@
                         <CheckBox x:Name="AutoHideCheck" Content="暂停或退出音乐 5 秒后自动隐藏" Margin="0,3" Checked="CheckOption_Changed" Unchecked="CheckOption_Changed" />
                         <CheckBox x:Name="ClickThroughCheck" Content="锁定浮窗（鼠标点击穿透）" Margin="0,3" Checked="CheckOption_Changed" Unchecked="CheckOption_Changed" />
                         <CheckBox x:Name="GlobalHotkeysCheck" Content="启用全局快捷键（Ctrl+Shift+L 显隐 / Ctrl+Shift+K 切换穿透）" Margin="0,3" Checked="CheckOption_Changed" Unchecked="CheckOption_Changed" />
+                        <CheckBox x:Name="ShowControlsCheck" Content="封面下方显示播放控制按钮（上一首 / 播放暂停 / 下一首）" Margin="0,3" Checked="CheckOption_Changed" Unchecked="CheckOption_Changed" />
                         <CheckBox x:Name="ShowTranslationCheck" Content="显示中文翻译" Margin="0,3,0,10" Checked="CheckOption_Changed" Unchecked="CheckOption_Changed" />
 
                         <Grid Margin="0,0,0,14">
@@ -138,23 +139,33 @@
                         <TextBox x:Name="SearchQueryBox" Height="28" VerticalContentAlignment="Center" KeyDown="SearchQueryBox_KeyDown" />
                     </DockPanel>
 
-                    <ListBox x:Name="SearchResultsList" Grid.Row="1" Margin="0,0,0,10">
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                <DockPanel LastChildFill="True" Margin="2,4" Width="505">
-                                    <Button Content="使用此歌词" DockPanel.Dock="Right" Padding="10,3" Tag="{Binding}" Click="UseCandidateButton_Click" VerticalAlignment="Center" />
-                                    <StackPanel Margin="0,0,10,0">
-                                        <TextBlock FontWeight="SemiBold" FontSize="12">
-                                            <Run Text="{Binding Title, Mode=OneWay}" />
-                                            <Run Text=" — " />
-                                            <Run Text="{Binding Artist, Mode=OneWay}" />
-                                        </TextBlock>
-                                        <TextBlock Text="{Binding Subtitle, Mode=OneWay}" Foreground="#666666" FontSize="11" />
-                                    </StackPanel>
-                                </DockPanel>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
+                    <Grid Grid.Row="1" Margin="0,0,0,10">
+                        <ListBox x:Name="SearchResultsList">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <DockPanel LastChildFill="True" Margin="2,4" Width="505">
+                                        <Button Content="使用此歌词" DockPanel.Dock="Right" Padding="10,3" Tag="{Binding}" Click="UseCandidateButton_Click" VerticalAlignment="Center" />
+                                        <StackPanel Margin="0,0,10,0">
+                                            <TextBlock FontWeight="SemiBold" FontSize="12">
+                                                <Run Text="{Binding Title, Mode=OneWay}" />
+                                                <Run Text=" — " />
+                                                <Run Text="{Binding Artist, Mode=OneWay}" />
+                                            </TextBlock>
+                                            <TextBlock Text="{Binding Subtitle, Mode=OneWay}" Foreground="#666666" FontSize="11" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <TextBlock x:Name="EmptySearchHintText"
+                                   Text="未找到匹配的歌词，请尝试简化歌名或使用外语原名重试。"
+                                   Foreground="#777777"
+                                   FontSize="12"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center"
+                                   Visibility="Collapsed"
+                                   IsHitTestVisible="False" />
+                    </Grid>
 
                     <TextBlock Grid.Row="2" Text="或直接粘贴 LRC / 文本歌词到下方并应用到当前曲目（会自动按歌曲记住）：" Foreground="#666666" FontSize="12" Margin="0,0,0,4" />
 

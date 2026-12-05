@@ -210,6 +210,7 @@ public sealed class AppSettings : INotifyPropertyChanged
     private PlayerFilterMode _playerFilterMode = PlayerFilterMode.AppleMusicAndSpotify;
     private bool _preferBuiltInTranslation = true;
     private bool _showTranslation = true;
+    private bool _showPlaybackControls = true;
     private bool _showFloatingWindow = true;
     private bool _clickThroughLocked = false;
     private bool _autoHideWhenPaused = false;
@@ -289,6 +290,12 @@ public sealed class AppSettings : INotifyPropertyChanged
     {
         get => _showTranslation;
         set => SetField(ref _showTranslation, value);
+    }
+
+    public bool ShowPlaybackControls
+    {
+        get => _showPlaybackControls;
+        set => SetField(ref _showPlaybackControls, value);
     }
 
     public bool ShowFloatingWindow

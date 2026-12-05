@@ -62,11 +62,19 @@ public static class LyricsFetcher
 
     private sealed class TrackMatchContext
     {
-        private static readonly string[] UnwantedTokens =
+        private static readonly string[] UnwantedSubstrings =
         {
             "instrumental", "off vocal", "off-vocal", "karaoke", "ringtone",
             "marimba", "8-bit", "8 bit", "music box", "lullaby",
-            "伴奏", "纯音乐", "消音", "翻唱", "cover", "dj版", "dj remix", "メロディー"
+            "english ver", "eng ver", "japanese ver", "jp ver", "jpn ver",
+            "chinese ver", "korean ver", "dome live", "sped up", "slowed", "nightcore",
+            "伴奏", "纯音乐", "消音", "翻唱", "dj版", "dj remix", "メロディー",
+            "ライブ", "现场版", "演唱会"
+        };
+
+        private static readonly string[] UnwantedWords =
+        {
+            "live", "cover", "remix", "acoustic", "concert", "unplugged"
         };
 
         private static readonly string[] BilingualSeparators = { " - ", " / ", " | ", "（", "(" };
@@ -135,9 +143,19 @@ public static class LyricsFetcher
         {
             var origLower = $"{OriginalTitle} {OriginalAlbum}".ToLowerInvariant();
             var candLower = $"{candidateTitle} {string.Join(" ", candidateArtists)}".ToLowerInvariant();
-            foreach (var token in UnwantedTokens)
+            foreach (var token in UnwantedSubstrings)
             {
                 if (candLower.Contains(token, StringComparison.Ordinal) && !origLower.Contains(token, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            var origWords = WordTokens($"{OriginalTitle} {OriginalAlbum}");
+            var candWords = WordTokens(candidateTitle);
+            foreach (var word in UnwantedWords)
+            {
+                if (candWords.Contains(word) && !origWords.Contains(word))
                 {
                     return true;
                 }
@@ -145,33 +163,92 @@ public static class LyricsFetcher
             return false;
         }
 
-        public double TitleMatchScore(string title, IEnumerable<string>? aliases = null)
+        public readonly record struct TitleMatchDetail(double Score, bool IsPrimaryMatch, bool MatchesOriginalDirectly);
+
+        public TitleMatchDetail TitleMatchDetails(string title, IEnumerable<string>? aliases = null)
         {
-            var variants = new List<string>();
-            void AddVariants(string raw)
+            var primaryVariants = new List<string>();
+            void AddVariants(List<string> target, string raw)
             {
                 if (string.IsNullOrWhiteSpace(raw)) return;
-                variants.Add(raw);
-                variants.Add(LrcParser.NormalizeQuery(raw));
-                variants.AddRange(SplitBilingualSegments(raw));
+                target.Add(raw);
+                target.Add(LrcParser.NormalizeQuery(raw));
+                target.AddRange(SplitBilingualSegments(raw));
             }
 
-            AddVariants(title);
-            if (aliases is not null)
-            {
-                foreach (var al in aliases) AddVariants(al);
-            }
+            AddVariants(primaryVariants, title);
 
-            double best = 0.0;
-            foreach (var cand in variants)
+            double primaryBest = 0.0;
+            foreach (var cand in primaryVariants)
             {
                 foreach (var valid in ValidTitles)
                 {
-                    best = Math.Max(best, SimilarityScore(cand, valid));
-                    if (best >= 1.0) return 1.0;
+                    primaryBest = Math.Max(primaryBest, SimilarityScore(cand, valid));
+                    if (primaryBest >= 1.0) break;
                 }
+                if (primaryBest >= 1.0) break;
             }
-            return best;
+
+            var origVariants = new List<string>();
+            if (!string.IsNullOrWhiteSpace(OriginalTitle))
+            {
+                origVariants.Add(LrcParser.NormalizeQuery(OriginalTitle));
+                origVariants.Add(OriginalTitle);
+            }
+            double directOrigBest = 0.0;
+            foreach (var cand in primaryVariants)
+            {
+                foreach (var orig in origVariants)
+                {
+                    directOrigBest = Math.Max(directOrigBest, SimilarityScore(cand, orig));
+                    if (directOrigBest >= 1.0) break;
+                }
+                if (directOrigBest >= 1.0) break;
+            }
+
+            if (primaryBest >= 0.6)
+            {
+                return new TitleMatchDetail(primaryBest, true, directOrigBest >= 0.85);
+            }
+
+            var aliasVariants = new List<string>();
+            if (aliases is not null)
+            {
+                foreach (var al in aliases) AddVariants(aliasVariants, al);
+            }
+
+            double rawAliasBest = 0.0;
+            foreach (var cand in aliasVariants)
+            {
+                foreach (var valid in ValidTitles)
+                {
+                    rawAliasBest = Math.Max(rawAliasBest, SimilarityScore(cand, valid));
+                    if (rawAliasBest >= 1.0) break;
+                }
+                if (rawAliasBest >= 1.0) break;
+            }
+
+            bool origHasNonLatin = ContainsCjkOrKanaOrHangul(OriginalTitle);
+            bool candHasNonLatin = ContainsCjkOrKanaOrHangul(title);
+            double aliasWeight = (origHasNonLatin && !candHasNonLatin) ? 0.68 : 0.78;
+            double discountedAlias = rawAliasBest * aliasWeight;
+
+            if (discountedAlias > primaryBest)
+            {
+                return new TitleMatchDetail(discountedAlias, false, false);
+            }
+            return new TitleMatchDetail(primaryBest, primaryBest > 0, directOrigBest >= 0.85);
+        }
+
+        public double TitleMatchScore(string title, IEnumerable<string>? aliases = null)
+            => TitleMatchDetails(title, aliases).Score;
+
+        public double AlbumMatchScore(string? album)
+        {
+            var origClean = LrcParser.NormalizeQuery(OriginalAlbum);
+            if (string.IsNullOrWhiteSpace(origClean) || string.IsNullOrWhiteSpace(album)) return 0.0;
+            var candClean = LrcParser.NormalizeQuery(album);
+            return Math.Max(SimilarityScore(candClean, origClean), SimilarityScore(album, OriginalAlbum));
         }
 
         public double ArtistMatchScore(IEnumerable<string> artists)
@@ -816,7 +893,7 @@ public static class LyricsFetcher
             }
         }
 
-        var scoredSongs = new List<(NetEaseSearchResponse.SongItem Song, double Score)>();
+        var scoredSongs = new List<(NetEaseSearchResponse.SongItem Song, double Score, bool IsPrimaryMatch)>();
         var seenIds = new HashSet<long>();
 
         foreach (var q in queries)
@@ -837,25 +914,40 @@ public static class LyricsFetcher
                 if (song.Alias is not null) allAliases.AddRange(song.Alias);
                 if (song.TransNames is not null) allAliases.AddRange(song.TransNames);
 
-                double tScore = ctx.TitleMatchScore(song.Name, allAliases);
+                var tDetail = ctx.TitleMatchDetails(song.Name, allAliases);
                 double aScore = ctx.ArtistMatchScore(songArtists);
 
                 // Strict gate: MUST verify both title AND artist
-                if (tScore < 0.6 || aScore < 0.55) continue;
+                if (tDetail.Score < 0.6 || aScore < 0.55) continue;
 
+                double directBonus = tDetail.MatchesOriginalDirectly ? 0.30 : 0.0;
+                double albumBonus = ctx.AlbumMatchScore(song.Album?.Name) >= 0.8 ? 0.25 : 0.0;
                 double durPenalty = ctx.DurationDiff(durSec) / 10.0;
-                double score = tScore * 2.5 + aScore * 1.8 - durPenalty;
-                scoredSongs.Add((song, score));
+                double score = tDetail.Score * 2.5 + directBonus + aScore * 1.8 + albumBonus - durPenalty;
+                scoredSongs.Add((song, score, tDetail.IsPrimaryMatch));
             }
-            if (scoredSongs.Any(s => s.Score >= 3.8)) break;
+            if (scoredSongs.Any(s => s.IsPrimaryMatch && s.Score >= 4.0)) break;
         }
 
-        var ranked = scoredSongs.OrderByDescending(s => s.Score).Take(4);
+        var ranked = scoredSongs.OrderByDescending(s => s.Score).Take(4).ToList();
+        if (ranked.Count == 0) return null;
+        var topEntry = ranked[0];
+
         FetchedLyrics? bestSyncedWithoutTrans = null;
         FetchedLyrics? bestPlain = null;
 
         foreach (var entry in ranked)
         {
+            if (topEntry.IsPrimaryMatch && !entry.IsPrimaryMatch && bestSyncedWithoutTrans is not null)
+            {
+                continue;
+            }
+            bool sameTierAsTop = (topEntry.Score - entry.Score) <= 0.55 && (!topEntry.IsPrimaryMatch || entry.IsPrimaryMatch);
+            if (bestSyncedWithoutTrans is not null && !sameTierAsTop)
+            {
+                break;
+            }
+
             var bundle = await FetchNetEaseLyricBundleAsync(entry.Song.Id, ct);
             if (bundle is null) continue;
             var parsed = LrcParser.Parse(bundle.RawLrc);

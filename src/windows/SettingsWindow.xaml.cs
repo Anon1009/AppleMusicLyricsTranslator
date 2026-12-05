@@ -96,6 +96,7 @@ public partial class SettingsWindow : Window
         AutoHideCheck.IsChecked = _settings.AutoHideWhenPaused;
         ClickThroughCheck.IsChecked = _settings.ClickThroughLocked;
         GlobalHotkeysCheck.IsChecked = _settings.EnableGlobalHotkeys;
+        ShowControlsCheck.IsChecked = _settings.ShowPlaybackControls;
         ShowTranslationCheck.IsChecked = _settings.ShowTranslation;
         SelectCombo(ReadingModeCombo, _settings.ReadingMode);
 
@@ -231,6 +232,7 @@ public partial class SettingsWindow : Window
         _settings.AutoHideWhenPaused = AutoHideCheck.IsChecked == true;
         _settings.ClickThroughLocked = ClickThroughCheck.IsChecked == true;
         _settings.EnableGlobalHotkeys = GlobalHotkeysCheck.IsChecked == true;
+        _settings.ShowPlaybackControls = ShowControlsCheck.IsChecked == true;
         _settings.ShowTranslation = ShowTranslationCheck.IsChecked == true;
     }
 
@@ -285,10 +287,12 @@ public partial class SettingsWindow : Window
 
         SearchButton.IsEnabled = false;
         SearchButton.Content = "搜索中…";
+        EmptySearchHintText.Visibility = Visibility.Collapsed;
         try
         {
             var results = await LyricsFetcher.SearchCandidatesAsync(q);
             SearchResultsList.ItemsSource = results;
+            EmptySearchHintText.Visibility = results.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
         finally
         {

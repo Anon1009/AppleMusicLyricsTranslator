@@ -44,7 +44,7 @@ final class LyricsCoordinator: ObservableObject {
             }
             .store(in: &cancellables)
 
-        musicMonitor.$interpolatedPosition
+        musicMonitor.positionPublisher
             .sink { [weak self] pos in
                 self?.updateActiveLine(position: pos)
             }
@@ -146,7 +146,9 @@ final class LyricsCoordinator: ObservableObject {
     }
 
     private func handleTrackUpdate(_ newTrack: TrackInfo) {
-        track = newTrack
+        if track != newTrack {
+            track = newTrack
+        }
         if let permError = musicMonitor.permissionErrorMessage {
             status = .permissionDenied(permError)
             return
@@ -372,32 +374,39 @@ final class LyricsCoordinator: ObservableObject {
 
     private func updateActiveLine(position: TimeInterval) {
         guard !lines.isEmpty else {
-            activeLineIndex = 0
-            return
-        }
-        if !isSynced {
-            if track.duration > 0 {
-                let ratio = max(0, min(1, position / track.duration))
-                activeLineIndex = min(lines.count - 1, Int(ratio * Double(lines.count)))
-            } else {
+            if activeLineIndex != 0 {
                 activeLineIndex = 0
             }
             return
         }
-
-        let effectiveTime = position + timeOffset + 0.15
-        var low = 0
-        var high = lines.count - 1
-        var matched = 0
-        while low <= high {
-            let mid = (low + high) / 2
-            if lines[mid].time <= effectiveTime {
-                matched = mid
-                low = mid + 1
+        let nextIndex: Int
+        if !isSynced {
+            if track.duration > 0 {
+                let ratio = max(0, min(1, position / track.duration))
+                nextIndex = min(lines.count - 1, Int(ratio * Double(lines.count)))
             } else {
-                high = mid - 1
+                nextIndex = 0
             }
+        } else {
+            let effectiveTime = position + timeOffset + 0.15
+            var low = 0
+            var high = lines.count - 1
+            var matched = 0
+            while low <= high {
+                let mid = (low + high) / 2
+                if lines[mid].time <= effectiveTime {
+                    matched = mid
+                    low = mid + 1
+                } else {
+                    high = mid - 1
+                }
+            }
+            nextIndex = matched
         }
-        activeLineIndex = matched
+
+        // Critical: only publish when the active line actually changed (prevents 10Hz SwiftUI redraws)
+        if activeLineIndex != nextIndex {
+            activeLineIndex = nextIndex
+        }
     }
 }

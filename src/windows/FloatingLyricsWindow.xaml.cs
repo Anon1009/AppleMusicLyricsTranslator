@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -11,6 +12,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 
 namespace AppleMusicLyricsTranslator;
 
@@ -29,7 +31,20 @@ public partial class FloatingLyricsWindow : Window
     private bool _isPointerDown;
     private Point _pointerDownScreenPos;
     private bool _didStartDrag;
-    private int _lastRenderedActiveIndex = -1;
+    private bool _isHovering;
+    private bool? _lastIsPlayingIcon;
+    private bool _isUserScrolling;
+    private string _lastTrackKey = "";
+    private CancellationTokenSource? _scrollResetCts;
+    private readonly List<StackPanel> _renderedRows = new();
+    private string _renderedRowsSignature = "";
+    private double _smoothScrollTargetOffset;
+    private bool _isSmoothScrolling;
+    private long _lastRenderTick;
+    private double _lastProgressRenderedSeconds = -1;
+    private double _currentArtSize = 84;
+    private double _ambientLuminance = 0.25;
+    private bool _isScrubbingProgress;
 
     private static readonly Brush WarmGoldBrush = new SolidColorBrush(Color.FromRgb(255, 237, 173));
     private static readonly Brush KanaCyanBrush = new SolidColorBrush(Color.FromArgb(230, 110, 235, 255));
@@ -68,7 +83,22 @@ public partial class FloatingLyricsWindow : Window
 
         _coordinator.StateChanged += () => Dispatcher.InvokeAsync(RenderLyrics);
         _coordinator.MediaMonitor.ArtworkUpdated += bmp => Dispatcher.InvokeAsync(() => ApplyArtwork(bmp));
-        _coordinator.MediaMonitor.TrackUpdated += track => Dispatcher.InvokeAsync(() => UpdateAutoHideState(track));
+        _coordinator.MediaMonitor.TrackUpdated += track => Dispatcher.InvokeAsync(() =>
+        {
+            if (track.TrackKey != _lastTrackKey)
+            {
+                _lastTrackKey = track.TrackKey;
+                ClearManualScroll(render: false);
+            }
+            UpdateAutoHideState(track);
+            UpdatePlayPauseIcon(track);
+            UpdateClipAndArtworkSize();
+            UpdateProgressBar(_coordinator.MediaMonitor.InterpolatedPosition, force: true);
+        });
+        _coordinator.MediaMonitor.PositionUpdated += pos => Dispatcher.InvokeAsync(() =>
+        {
+            UpdateProgressBar(pos, force: false);
+        });
         _settings.PropertyChanged += OnSettingsPropertyChanged;
 
         ApplyVisualSettings();
@@ -92,6 +122,8 @@ public partial class FloatingLyricsWindow : Window
         _hwndSource?.RemoveHook(WndProc);
         _settings.PropertyChanged -= OnSettingsPropertyChanged;
         _autoHideCts?.Cancel();
+        _scrollResetCts?.Cancel();
+        StopSmoothScroll();
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -225,6 +257,9 @@ public partial class FloatingLyricsWindow : Window
                     break;
                 case nameof(AppSettings.BackgroundOpacity):
                     ApplyVisualSettings();
+                    break;
+                case nameof(AppSettings.ShowPlaybackControls):
+                    UpdateClipAndArtworkSize();
                     break;
                 case nameof(AppSettings.FontSize):
                 case nameof(AppSettings.ShowTranslation):
@@ -364,40 +399,328 @@ public partial class FloatingLyricsWindow : Window
         double h = ActualHeight > 0 ? ActualHeight : Height;
         CardClipGeometry.Rect = new Rect(0, 0, w, h);
 
-        double artSize = Math.Min(140, Math.Max(52, h - 28));
+        double outerPadH = Math.Min(38, Math.Max(16, w * 0.044));
+        double outerPadV = Math.Min(28, Math.Max(13, h * 0.062));
+        double colSpacing = Math.Min(40, Math.Max(16, w * 0.046));
+        MainContentGrid.Margin = new Thickness(outerPadH, outerPadV, outerPadH, outerPadV);
+        ColumnGap.Width = new GridLength(colSpacing);
+
+        var track = _coordinator.MediaMonitor.CurrentTrack;
+        bool hasTrack = !track.IsEmpty;
+
+        bool wantControls = _settings.ShowPlaybackControls && h >= 118 && w >= 260;
+        bool wantMeta = hasTrack && h >= 245 && w >= 380;
+        bool wantProgress = hasTrack && track.Duration > 1 && h >= 290 && w >= 420;
+
+        double controlsH = wantControls ? Math.Min(34, Math.Max(22, h * 0.092)) : 0;
+        double metaH = wantMeta ? (h >= 340 ? 38 : 33) : 0;
+        double progressH = wantProgress ? 26 : 0;
+
+        double metaGap = wantMeta ? Math.Min(14, Math.Max(9, h * 0.03)) : 0;
+        double progressGap = wantProgress ? Math.Min(14, Math.Max(8, h * 0.028)) : 0;
+        double controlsGap = wantControls ? (wantProgress ? Math.Min(14, Math.Max(8, h * 0.026)) : Math.Min(14, Math.Max(7, h * 0.035))) : 0;
+
+        double maxArtW = Math.Max(48, w * (wantMeta ? 0.37 : 0.31));
+        double extraFullH = (wantMeta ? metaH + metaGap : 0)
+            + (wantProgress ? progressH + progressGap : 0)
+            + (wantControls ? controlsH + controlsGap : 0);
+        double candFull = Math.Min(310, Math.Min(maxArtW, h - outerPadV * 2 - extraFullH));
+
+        bool showProgress = wantProgress && candFull >= 122;
+        double extraAfterProg = (wantMeta ? metaH + metaGap : 0)
+            + (showProgress ? progressH + progressGap : 0)
+            + (wantControls ? controlsH + controlsGap : 0);
+        double candMeta = Math.Min(310, Math.Min(maxArtW, h - outerPadV * 2 - extraAfterProg));
+
+        bool showMeta = wantMeta && candMeta >= 106;
+        double extraAfterMeta = (showMeta ? metaH + metaGap : 0)
+            + (showProgress ? progressH + progressGap : 0)
+            + (wantControls ? controlsH + controlsGap : 0);
+        double candCtrl = Math.Min(310, Math.Min(maxArtW, h - outerPadV * 2 - extraAfterMeta));
+
+        bool showControls = wantControls && candCtrl >= 74;
+        double finalExtraH = (showMeta ? metaH + metaGap : 0)
+            + (showProgress ? progressH + progressGap : 0)
+            + (showControls ? controlsH + controlsGap : 0);
+        double availH = Math.Max(48, h - outerPadV * 2 - finalExtraH);
+        double artSize = Math.Min(310, Math.Max(48, Math.Min(availH, maxArtW)));
+        double corner = Math.Min(16, Math.Max(8, artSize * 0.075));
+        _currentArtSize = artSize;
+
         ArtworkFrame.Width = artSize;
         ArtworkFrame.Height = artSize;
-        ArtworkPlaceholderIcon.FontSize = Math.Max(18, artSize * 0.34);
+        ArtworkFrame.CornerRadius = new CornerRadius(corner);
+        ArtworkPlaceholderIcon.FontSize = Math.Max(18, artSize * 0.32);
+
+        TrackMetaPanel.Visibility = showMeta ? Visibility.Visible : Visibility.Collapsed;
+        if (showMeta)
+        {
+            TrackMetaPanel.Width = artSize;
+            TrackMetaPanel.Margin = new Thickness(0, metaGap, 0, 0);
+            TrackTitleText.FontSize = Math.Min(15.5, Math.Max(12.5, artSize * 0.064));
+            TrackSubtitleText.FontSize = Math.Min(12.5, Math.Max(10.5, artSize * 0.052));
+            TrackTitleText.Text = track.Name;
+            string subtitle = (artSize >= 175 && !string.IsNullOrWhiteSpace(track.Album) && track.Album != track.Name)
+                ? $"{track.Artist} — {track.Album}"
+                : track.Artist;
+            TrackSubtitleText.Text = subtitle;
+            TrackSubtitleText.Visibility = string.IsNullOrWhiteSpace(subtitle) ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        ProgressBarPanel.Visibility = showProgress ? Visibility.Visible : Visibility.Collapsed;
+        if (showProgress)
+        {
+            ProgressBarPanel.Width = artSize;
+            ProgressBarPanel.Margin = new Thickness(0, progressGap, 0, 0);
+            UpdateProgressBar(_coordinator.MediaMonitor.InterpolatedPosition, force: true);
+        }
+
+        PlaybackControlsBar.Visibility = showControls ? Visibility.Visible : Visibility.Collapsed;
+        if (showControls)
+        {
+            PlaybackControlsBar.Width = artSize;
+            PlaybackControlsBar.Height = controlsH;
+            PlaybackControlsBar.Margin = new Thickness(0, controlsGap, 0, 0);
+            double sideSlot = Math.Max(20, Math.Min(controlsH, Math.Floor(artSize * 0.27)));
+            double playSlot = Math.Max(24, Math.Min(controlsH + 4, Math.Floor(artSize * 0.32)));
+            double sideSize = Math.Min(17, Math.Max(11, sideSlot * 0.56));
+            double playSize = Math.Min(22, Math.Max(13, playSlot * 0.66));
+            PrevTrackButton.FontSize = sideSize;
+            NextTrackButton.FontSize = sideSize;
+            PlayPauseButton.FontSize = playSize;
+        }
+    }
+
+    private void UpdateProgressBar(double position, bool force)
+    {
+        if (ProgressBarPanel.Visibility != Visibility.Visible) return;
+        if (_isScrubbingProgress && !force) return;
+        double dur = Math.Max(1.0, _coordinator.MediaMonitor.CurrentTrack.Duration);
+        double pos = Math.Clamp(position, 0, dur);
+        if (!force && Math.Abs(pos - _lastProgressRenderedSeconds) < 0.25 && (int)pos == (int)_lastProgressRenderedSeconds)
+        {
+            return;
+        }
+        _lastProgressRenderedSeconds = pos;
+
+        double ratio = pos / dur;
+        double h = ProgressBarTrack.Height;
+        ProgressBarFill.Width = Math.Max(h, _currentArtSize * ratio);
+        ElapsedTimeText.Text = FormatTime(pos);
+        RemainingTimeText.Text = $"-{FormatTime(Math.Max(0, dur - pos))}";
+    }
+
+    private static string FormatTime(double seconds)
+    {
+        int total = Math.Max(0, (int)Math.Floor(seconds));
+        return $"{total / 60}:{total % 60:00}";
+    }
+
+    private void ProgressBarHitArea_MouseEnter(object sender, MouseEventArgs e)
+    {
+        SetProgressBarEngaged(true);
+    }
+
+    private void ProgressBarHitArea_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (!_isScrubbingProgress) SetProgressBarEngaged(false);
+    }
+
+    private void ProgressBarHitArea_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        double dur = _coordinator.MediaMonitor.CurrentTrack.Duration;
+        if (dur <= 1) return;
+        _isScrubbingProgress = true;
+        ProgressBarHitArea.CaptureMouse();
+        SetProgressBarEngaged(true);
+        double target = CalculateScrubTarget(e.GetPosition(ProgressBarHitArea).X, dur);
+        UpdateProgressBar(target, force: true);
+        e.Handled = true;
+    }
+
+    private void ProgressBarHitArea_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_isScrubbingProgress) return;
+        double dur = _coordinator.MediaMonitor.CurrentTrack.Duration;
+        if (dur <= 1) return;
+        double target = CalculateScrubTarget(e.GetPosition(ProgressBarHitArea).X, dur);
+        UpdateProgressBar(target, force: true);
+    }
+
+    private async void ProgressBarHitArea_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isScrubbingProgress && _didStartDrag) return;
+        bool wasScrubbing = _isScrubbingProgress;
+        _isScrubbingProgress = false;
+        if (wasScrubbing) ProgressBarHitArea.ReleaseMouseCapture();
+        if (!ProgressBarHitArea.IsMouseOver) SetProgressBarEngaged(false);
+
+        double dur = _coordinator.MediaMonitor.CurrentTrack.Duration;
+        if (dur <= 1) return;
+        double target = CalculateScrubTarget(e.GetPosition(ProgressBarHitArea).X, dur);
+        e.Handled = true;
+        UpdateProgressBar(target, force: true);
+        await _coordinator.MediaMonitor.SeekAsync(target);
+    }
+
+    private double CalculateScrubTarget(double x, double duration)
+    {
+        double width = ProgressBarHitArea.ActualWidth > 0 ? ProgressBarHitArea.ActualWidth : _currentArtSize;
+        if (width <= 1) return 0;
+        return Math.Clamp(x / width, 0, 1) * duration;
+    }
+
+    private void SetProgressBarEngaged(bool engaged)
+    {
+        double h = engaged ? 6.5 : 4.5;
+        var radius = new CornerRadius(h / 2.0);
+        ProgressBarTrack.Height = h;
+        ProgressBarTrack.CornerRadius = radius;
+        ProgressBarFill.Height = h;
+        ProgressBarFill.CornerRadius = radius;
+        ProgressBarFill.Background = new SolidColorBrush(Color.FromArgb(engaged ? (byte)240 : (byte)200, 255, 255, 255));
+    }
+
+    private void UpdatePlayPauseIcon(TrackInfo track)
+    {
+        bool isPlaying = track.IsPlaying;
+        bool shouldExpandArtwork = track.IsEmpty || isPlaying;
+        if (_lastIsPlayingIcon == isPlaying)
+        {
+            UpdateArtworkPlayScale(shouldExpandArtwork, animate: false);
+            return;
+        }
+        bool animate = _lastIsPlayingIcon.HasValue;
+        _lastIsPlayingIcon = isPlaying;
+
+        PlayPauseButton.Content = isPlaying ? "⏸" : "▶";
+        PlayPauseButton.ToolTip = isPlaying ? "暂停" : "播放";
+
+        if (animate)
+        {
+            AnimateControlTransition(PlayPauseButton, 0.72);
+        }
+        UpdateArtworkPlayScale(shouldExpandArtwork, animate: animate);
+    }
+
+    private void UpdateArtworkPlayScale(bool expanded, bool animate)
+    {
+        double target = expanded ? 1.0 : 0.86;
+        ArtworkFrame.RenderTransformOrigin = new Point(0.5, 0.5);
+        if (ArtworkFrame.RenderTransform is not ScaleTransform scale)
+        {
+            scale = new ScaleTransform(target, target);
+            ArtworkFrame.RenderTransform = scale;
+            return;
+        }
+
+        if (animate && SystemParameters.ClientAreaAnimation)
+        {
+            var dur = TimeSpan.FromMilliseconds(expanded ? 380 : 300);
+            IEasingFunction ease = expanded
+                ? new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.24 }
+                : new CubicEase { EasingMode = EasingMode.EaseOut };
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(target, dur) { EasingFunction = ease });
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(target, dur) { EasingFunction = ease });
+        }
+        else
+        {
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            scale.ScaleX = target;
+            scale.ScaleY = target;
+        }
+    }
+
+    private static void AnimateControlTransition(UIElement element, double fromScale)
+    {
+        var scale = new ScaleTransform(fromScale, fromScale);
+        element.RenderTransformOrigin = new Point(0.5, 0.5);
+        element.RenderTransform = scale;
+
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var dur = TimeSpan.FromMilliseconds(220);
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(fromScale, 1.0, dur) { EasingFunction = ease });
+        scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(fromScale, 1.0, dur) { EasingFunction = ease });
+        element.BeginAnimation(OpacityProperty, new DoubleAnimation(0.35, 1.0, dur) { EasingFunction = ease });
     }
 
     private void ApplyVisualSettings()
     {
-        DarkOverlayRect.Opacity = Math.Max(0.22, _settings.BackgroundOpacity * 0.55);
+        double brightBoost = Math.Min(0.24, Math.Max(0.0, (_ambientLuminance - 0.42) * 0.52));
+        double contrastBoost = SystemParameters.HighContrast ? 0.25 : 0.0;
+        DarkOverlayRect.Opacity = Math.Min(0.84, Math.Max(0.20, _settings.BackgroundOpacity * 0.50) + brightBoost + contrastBoost);
     }
 
     private void ApplyArtwork(BitmapImage? bmp)
     {
-        var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(380));
-        var ambientFade = new DoubleAnimation(0.0, 0.72, TimeSpan.FromMilliseconds(420));
+        _ambientLuminance = bmp is not null ? EstimateArtworkLuminance(bmp) : 0.25;
+        ApplyVisualSettings();
 
         AlbumArtworkImage.Source = bmp;
         AmbientArtworkImage.Source = bmp;
         ArtworkPlaceholderIcon.Visibility = bmp is null ? Visibility.Visible : Visibility.Collapsed;
 
-        if (bmp is not null)
+        if (bmp is not null && SystemParameters.ClientAreaAnimation)
         {
+            var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(380));
+            var ambientFade = new DoubleAnimation(0.0, 0.72, TimeSpan.FromMilliseconds(420));
             AlbumArtworkImage.BeginAnimation(OpacityProperty, fadeIn);
             AmbientArtworkImage.BeginAnimation(OpacityProperty, ambientFade);
+        }
+        else
+        {
+            AlbumArtworkImage.Opacity = 1.0;
+            AmbientArtworkImage.Opacity = SystemParameters.HighContrast ? 0.25 : 0.72;
+        }
+    }
+
+    private static double EstimateArtworkLuminance(BitmapSource bmp)
+    {
+        try
+        {
+            var converted = new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0);
+            int w = converted.PixelWidth;
+            int h = converted.PixelHeight;
+            if (w <= 0 || h <= 0) return 0.25;
+
+            int stride = w * 4;
+            byte[] pixels = new byte[stride * h];
+            converted.CopyPixels(pixels, stride, 0);
+
+            int stepX = Math.Max(1, w / 24);
+            int stepY = Math.Max(1, h / 24);
+            double sum = 0;
+            int count = 0;
+            for (int y = 0; y < h; y += stepY)
+            {
+                int rowOffset = y * stride;
+                for (int x = 0; x < w; x += stepX)
+                {
+                    int idx = rowOffset + x * 4;
+                    double b = pixels[idx] / 255.0;
+                    double g = pixels[idx + 1] / 255.0;
+                    double r = pixels[idx + 2] / 255.0;
+                    sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    count++;
+                }
+            }
+            return count > 0 ? sum / count : 0.25;
+        }
+        catch
+        {
+            return 0.25;
         }
     }
 
     private void RenderLyrics()
     {
-        LyricsStackPanel.Children.Clear();
-
         switch (_coordinator.StatusKind)
         {
             case LyricsStatusKind.WaitingForMusic:
+                _renderedRowsSignature = "";
+                _renderedRows.Clear();
+                LyricsStackPanel.Children.Clear();
                 LyricsViewport.OpacityMask = null;
                 LyricsStackPanel.Children.Add(new TextBlock
                 {
@@ -410,6 +733,9 @@ public partial class FloatingLyricsWindow : Window
                 return;
 
             case LyricsStatusKind.FetchingLyrics:
+                _renderedRowsSignature = "";
+                _renderedRows.Clear();
+                LyricsStackPanel.Children.Clear();
                 LyricsViewport.OpacityMask = null;
                 LyricsStackPanel.Children.Add(new TextBlock
                 {
@@ -422,6 +748,9 @@ public partial class FloatingLyricsWindow : Window
                 return;
 
             case LyricsStatusKind.NotFound:
+                _renderedRowsSignature = "";
+                _renderedRows.Clear();
+                LyricsStackPanel.Children.Clear();
                 LyricsViewport.OpacityMask = null;
                 LyricsStackPanel.Children.Add(new TextBlock
                 {
@@ -445,6 +774,9 @@ public partial class FloatingLyricsWindow : Window
         var lines = _coordinator.Lines;
         if (lines.Count == 0)
         {
+            _renderedRowsSignature = "";
+            _renderedRows.Clear();
+            LyricsStackPanel.Children.Clear();
             LyricsViewport.OpacityMask = null;
             LyricsStackPanel.Children.Add(new TextBlock
             {
@@ -459,183 +791,353 @@ public partial class FloatingLyricsWindow : Window
         }
 
         double baseFont = _settings.FontSize;
-        double rowH = baseFont * (_settings.ShowTranslation ? 2.15 : 1.35) + 8.0;
-        double availH = Math.Max(50, (ActualHeight > 0 ? ActualHeight : Height) - 20);
-        int maxLines = Math.Clamp((int)Math.Floor(availH / rowH), 1, 7);
+        double h = ActualHeight > 0 ? ActualHeight : Height;
+        bool isTiny = h < 130;
+        double anchorRatio = isTiny ? 0.12 : (h < 185 ? 0.28 : (h < 250 ? 0.34 : 0.36));
+        double topFadeEnd = isTiny ? 0.0 : (h < 250 ? 0.08 : (h < 340 ? 0.13 : 0.18));
+        double bottomFadeStart = isTiny ? 0.84 : (h < 250 ? 0.87 : 0.82);
+        double topPad = isTiny ? 4 : (h < 250 ? Math.Max(18, h * 0.22) : Math.Max(26, h * 0.34));
+        double bottomPad = Math.Max(56, h * 0.64);
+        double rowGap = h >= 250 ? 20.0 : (h >= 175 ? 15.0 : 10.0);
 
-        int idx = Math.Clamp(_coordinator.ActiveLineIndex, 0, lines.Count - 1);
-        var visible = BuildVisibleItems(lines, idx, maxLines);
+        int activeIdx = Math.Clamp(_coordinator.ActiveLineIndex, 0, lines.Count - 1);
+        BackToCurrentButton.Visibility = _isUserScrolling ? Visibility.Visible : Visibility.Collapsed;
+        if (_isUserScrolling) ResizeHintText.Visibility = Visibility.Collapsed;
 
-        // Apply subtle vertical edge fade mask when showing 3+ lines (like Apple Music)
-        if (maxLines >= 3)
+        // Only rebuild WPF visual tree when lyrics content or layout settings change;
+        // on lyric line transitions, update existing rows in-place for high-FPS smoothness.
+        int transCount = 0;
+        int readingCount = 0;
+        for (int i = 0; i < lines.Count; i++)
         {
+            if (!string.IsNullOrEmpty(lines[i].Translation)) transCount++;
+            if (!string.IsNullOrEmpty(lines[i].Kana) || !string.IsNullOrEmpty(lines[i].Romaji)) readingCount++;
+        }
+        string sig = $"{_coordinator.Track.TrackKey}|{lines.Count}|{transCount}|{readingCount}|{baseFont:F1}|{_settings.ReadingMode}|{_settings.ShowTranslation}|{_coordinator.SongLanguage}|{(int)Math.Round(h)}|{_coordinator.StatusKind}|{_coordinator.StatusMessage}";
+        bool needRebuild = sig != _renderedRowsSignature || _renderedRows.Count != lines.Count;
+
+        if (needRebuild)
+        {
+            _renderedRowsSignature = sig;
+            _renderedRows.Clear();
+            LyricsStackPanel.Children.Clear();
+
             LyricsViewport.OpacityMask = new LinearGradientBrush(
-                new GradientStopCollection
-                {
-                    new(Colors.Transparent, 0.0),
-                    new(Colors.Black, 0.09),
-                    new(Colors.Black, 0.91),
-                    new(Colors.Transparent, 1.0)
-                },
+                isTiny
+                    ? new GradientStopCollection
+                    {
+                        new(Colors.Black, 0.0),
+                        new(Colors.Black, bottomFadeStart),
+                        new(Colors.Transparent, 1.0)
+                    }
+                    : new GradientStopCollection
+                    {
+                        new(Colors.Transparent, 0.0),
+                        new(Color.FromArgb(140, 0, 0, 0), topFadeEnd * 0.52),
+                        new(Colors.Black, topFadeEnd),
+                        new(Colors.Black, bottomFadeStart),
+                        new(Colors.Transparent, 1.0)
+                    },
                 new Point(0, 0),
                 new Point(0, 1));
+
+            LyricsStackPanel.Children.Add(new Border { Height = topPad });
+
+            for (int i = 0; i < lines.Count; i++)
+            {
+                var row = CreateLyricRow(lines[i], baseFont, rowGap);
+                _renderedRows.Add(row);
+                LyricsStackPanel.Children.Add(row);
+            }
+
+            if (_coordinator.StatusKind == LyricsStatusKind.Translating)
+            {
+                LyricsStackPanel.Children.Add(new TextBlock
+                {
+                    Text = _coordinator.StatusMessage,
+                    FontSize = 11,
+                    Margin = new Thickness(0, 4, 0, 0),
+                    Foreground = new SolidColorBrush(Color.FromArgb(170, 255, 255, 255))
+                });
+            }
+            else if (_coordinator.StatusKind == LyricsStatusKind.Error)
+            {
+                LyricsStackPanel.Children.Add(new TextBlock
+                {
+                    Text = _coordinator.StatusMessage,
+                    FontSize = 11,
+                    Margin = new Thickness(0, 4, 0, 0),
+                    Foreground = Brushes.Salmon,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+            }
+
+            LyricsStackPanel.Children.Add(new Border { Height = bottomPad });
+        }
+
+        UpdateLyricRowVisuals(activeIdx, h);
+
+        if (!_isUserScrolling)
+        {
+            if (needRebuild)
+            {
+                Dispatcher.InvokeAsync(() => ScrollActiveRowIntoView(activeIdx, anchorRatio, topFadeEnd, animate: false), DispatcherPriority.Loaded);
+            }
+            else
+            {
+                ScrollActiveRowIntoView(activeIdx, anchorRatio, topFadeEnd, animate: true);
+            }
+        }
+    }
+
+    private void UpdateLyricRowVisuals(int activeIdx, double viewportHeight)
+    {
+        int maxBlurDist = Math.Max(4, (int)Math.Ceiling(viewportHeight / 55.0));
+        var animDur = TimeSpan.FromMilliseconds(260);
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+        for (int i = 0; i < _renderedRows.Count; i++)
+        {
+            var row = _renderedRows[i];
+            bool isCurrent = i == activeIdx;
+            int dist = Math.Abs(i - activeIdx);
+            bool nearViewport = dist <= maxBlurDist;
+
+            double targetOpacity = isCurrent
+                ? 1.0
+                : (_isUserScrolling
+                    ? 0.78
+                    : (i < activeIdx
+                        ? (dist == 1 ? 0.34 : Math.Max(0.14, 0.28 - (dist - 1) * 0.08))
+                        : Math.Max(0.24, 0.58 - (dist - 1) * 0.12)));
+
+            double rawBlur = (isCurrent || _isUserScrolling || !nearViewport)
+                ? 0.0
+                : (i < activeIdx
+                    ? (dist == 1 ? 4.2 : Math.Min(6.5, 4.2 + (dist - 1) * 1.4))
+                    : Math.Min(5.8, 2.4 + (dist - 1) * 1.3));
+            double effectiveBlur = (_isHovering && !_isUserScrolling) ? rawBlur * 0.25 : rawBlur;
+
+            if (nearViewport)
+            {
+                row.BeginAnimation(OpacityProperty, new DoubleAnimation(targetOpacity, animDur) { EasingFunction = ease });
+                if (row.RenderTransform is ScaleTransform scale)
+                {
+                    double targetScale = isCurrent ? 1.0 : 0.95;
+                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(targetScale, animDur) { EasingFunction = ease });
+                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(targetScale, animDur) { EasingFunction = ease });
+                }
+            }
+            else
+            {
+                row.BeginAnimation(OpacityProperty, null);
+                row.Opacity = targetOpacity;
+                if (row.RenderTransform is ScaleTransform scale)
+                {
+                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                    scale.ScaleX = isCurrent ? 1.0 : 0.95;
+                    scale.ScaleY = isCurrent ? 1.0 : 0.95;
+                }
+            }
+
+            if (effectiveBlur > 0.2)
+            {
+                if (row.Effect is BlurEffect existingBlur)
+                {
+                    if (Math.Abs(existingBlur.Radius - effectiveBlur) > 0.15)
+                    {
+                        existingBlur.Radius = effectiveBlur;
+                    }
+                }
+                else
+                {
+                    row.Effect = new BlurEffect
+                    {
+                        Radius = effectiveBlur,
+                        KernelType = KernelType.Gaussian,
+                        RenderingBias = RenderingBias.Performance
+                    };
+                }
+            }
+            else if (row.Effect is not null)
+            {
+                row.Effect = null;
+            }
+        }
+    }
+
+    private void ScrollActiveRowIntoView(int activeIdx, double anchorRatio, double safeTopRatio, bool animate)
+    {
+        if (activeIdx < 0 || activeIdx >= _renderedRows.Count) return;
+        var row = _renderedRows[activeIdx];
+        try
+        {
+            if (!animate)
+            {
+                LyricsScrollViewer.UpdateLayout();
+            }
+            var pos = row.TranslatePoint(new Point(0, 0), LyricsStackPanel);
+            double viewportH = LyricsScrollViewer.ViewportHeight > 0 ? LyricsScrollViewer.ViewportHeight : LyricsViewport.ActualHeight;
+            double rowH = row.ActualHeight;
+            double safeTop = safeTopRatio > 0 ? (viewportH * safeTopRatio + 4.0) : 0.0;
+            double desiredTop = viewportH * anchorRatio - rowH * anchorRatio;
+            double maxTop = viewportH - rowH - 8.0;
+            if (maxTop >= safeTop)
+            {
+                desiredTop = Math.Min(Math.Max(desiredTop, safeTop), maxTop);
+            }
+            else
+            {
+                desiredTop = Math.Max(0, Math.Min(safeTop, viewportH - rowH));
+            }
+            double target = Math.Max(0, Math.Min(LyricsScrollViewer.ScrollableHeight, pos.Y - desiredTop));
+
+            if (!animate || Math.Abs(target - LyricsScrollViewer.VerticalOffset) < 1.0)
+            {
+                StopSmoothScroll();
+                LyricsScrollViewer.ScrollToVerticalOffset(target);
+            }
+            else
+            {
+                StartSmoothScrollTo(target);
+            }
+        }
+        catch { }
+    }
+
+    private void StartSmoothScrollTo(double targetOffset)
+    {
+        _smoothScrollTargetOffset = targetOffset;
+        if (!_isSmoothScrolling)
+        {
+            _isSmoothScrolling = true;
+            _lastRenderTick = Stopwatch.GetTimestamp();
+            CompositionTarget.Rendering += OnSmoothScrollFrame;
+        }
+    }
+
+    private void StopSmoothScroll()
+    {
+        if (_isSmoothScrolling)
+        {
+            _isSmoothScrolling = false;
+            CompositionTarget.Rendering -= OnSmoothScrollFrame;
+        }
+    }
+
+    private void OnSmoothScrollFrame(object? sender, EventArgs e)
+    {
+        if (_isUserScrolling)
+        {
+            StopSmoothScroll();
+            return;
+        }
+
+        long now = Stopwatch.GetTimestamp();
+        double dt = Math.Clamp((now - _lastRenderTick) / (double)Stopwatch.Frequency, 0.001, 0.05);
+        _lastRenderTick = now;
+
+        double cur = LyricsScrollViewer.VerticalOffset;
+        double diff = _smoothScrollTargetOffset - cur;
+        if (Math.Abs(diff) < 0.6)
+        {
+            LyricsScrollViewer.ScrollToVerticalOffset(_smoothScrollTargetOffset);
+            StopSmoothScroll();
         }
         else
         {
-            LyricsViewport.OpacityMask = null;
-        }
-
-        foreach (var item in visible)
-        {
-            LyricsStackPanel.Children.Add(CreateLyricRow(item.Line, item.IsCurrent, item.Opacity, baseFont));
-        }
-
-        if (_coordinator.StatusKind == LyricsStatusKind.Translating)
-        {
-            LyricsStackPanel.Children.Add(new TextBlock
-            {
-                Text = _coordinator.StatusMessage,
-                FontSize = 11,
-                Margin = new Thickness(0, 4, 0, 0),
-                Foreground = new SolidColorBrush(Color.FromArgb(170, 255, 255, 255))
-            });
-        }
-        else if (_coordinator.StatusKind == LyricsStatusKind.Error)
-        {
-            LyricsStackPanel.Children.Add(new TextBlock
-            {
-                Text = _coordinator.StatusMessage,
-                FontSize = 11,
-                Margin = new Thickness(0, 4, 0, 0),
-                Foreground = Brushes.Salmon,
-                TextTrimming = TextTrimming.CharacterEllipsis
-            });
-        }
-
-        // Smooth scroll-in animation when active lyric line advances
-        if (_lastRenderedActiveIndex != idx)
-        {
-            _lastRenderedActiveIndex = idx;
-            var translate = new TranslateTransform(0, 10);
-            LyricsStackPanel.RenderTransform = translate;
-            translate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(10, 0, TimeSpan.FromMilliseconds(260))
-            {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-            });
+            // Frame-rate-independent exponential ease-out synchronized to display VSync (60/120/144Hz)
+            double factor = 1.0 - Math.Exp(-10.5 * dt);
+            LyricsScrollViewer.ScrollToVerticalOffset(cur + diff * factor);
         }
     }
 
-    private static List<(LyricLine Line, bool IsCurrent, double Opacity)> BuildVisibleItems(
-        List<LyricLine> lines,
-        int idx,
-        int maxLines)
-    {
-        var items = new List<(LyricLine, bool, double)>();
-        if (maxLines == 1)
-        {
-            items.Add((lines[idx], true, 1.0));
-            return items;
-        }
-        if (maxLines == 2)
-        {
-            items.Add((lines[idx], true, 1.0));
-            if (idx + 1 < lines.Count) items.Add((lines[idx + 1], false, 0.52));
-            return items;
-        }
-
-        int prevCount = Math.Max(1, (maxLines - 1) / 3);
-        int nextCount = maxLines - 1 - prevCount;
-
-        int startPrev = Math.Max(0, idx - prevCount);
-        for (int i = startPrev; i < idx; i++)
-        {
-            int dist = idx - i;
-            double fade = Math.Max(0.28, 0.56 - (dist - 1) * 0.1);
-            items.Add((lines[i], false, fade));
-        }
-
-        items.Add((lines[idx], true, 1.0));
-
-        int endNext = Math.Min(lines.Count - 1, idx + nextCount);
-        for (int i = idx + 1; i <= endNext; i++)
-        {
-            int dist = i - idx;
-            double fade = Math.Max(0.28, 0.56 - (dist - 1) * 0.1);
-            items.Add((lines[i], false, fade));
-        }
-
-        return items;
-    }
-
-    private UIElement CreateLyricRow(LyricLine line, bool isCurrent, double opacity, double baseFont)
+    private StackPanel CreateLyricRow(LyricLine line, double baseFont, double rowGap)
     {
         var row = new StackPanel
         {
-            Margin = new Thickness(0, 2.5, 0, 2.5),
+            Margin = new Thickness(0, 0, 0, rowGap),
             Background = Brushes.Transparent,
             Cursor = _coordinator.IsSynced ? Cursors.Hand : Cursors.Arrow,
+            RenderTransform = new ScaleTransform(0.95, 0.95),
+            RenderTransformOrigin = new Point(0, 0.5),
             Tag = line
         };
 
-        if (!isCurrent)
-        {
-            row.RenderTransform = new ScaleTransform(0.93, 0.93);
-            row.RenderTransformOrigin = new Point(0, 0.5);
-        }
-
-        if (isCurrent)
-        {
-            bool isJapanese = _coordinator.SongLanguage == SongLanguage.Japanese;
-            if ((_settings.ReadingMode == ReadingMode.Kana || _settings.ReadingMode == ReadingMode.Both)
-                && isJapanese && !string.IsNullOrWhiteSpace(line.Kana))
-            {
-                row.Children.Add(new TextBlock
-                {
-                    Text = line.Kana,
-                    FontSize = Math.Max(11, baseFont * 0.65),
-                    Foreground = KanaCyanBrush,
-                    TextWrapping = TextWrapping.Wrap
-                });
-            }
-
-            if ((_settings.ReadingMode == ReadingMode.Romaji || _settings.ReadingMode == ReadingMode.Both)
-                && !string.IsNullOrWhiteSpace(line.Romaji))
-            {
-                row.Children.Add(new TextBlock
-                {
-                    Text = line.Romaji,
-                    FontSize = Math.Max(10, baseFont * (_settings.ReadingMode == ReadingMode.Both ? 0.58 : 0.64)),
-                    Foreground = _settings.ReadingMode == ReadingMode.Both ? RomajiSoftBrush : KanaCyanBrush,
-                    TextWrapping = TextWrapping.Wrap
-                });
-            }
-        }
-
+        // 1. Original lyric on top (constant Bold weight prevents WPF text re-layout on line switch)
+        double origLineH = baseFont * 1.32;
         var origBlock = new TextBlock
         {
             Text = line.Original,
             FontSize = baseFont,
-            FontWeight = isCurrent ? FontWeights.Bold : FontWeights.SemiBold,
-            Foreground = new SolidColorBrush(Color.FromArgb((byte)(Math.Clamp(isCurrent ? 1.0 : opacity, 0, 1) * 255), 255, 255, 255)),
-            TextWrapping = isCurrent ? TextWrapping.Wrap : TextWrapping.NoWrap,
-            TextTrimming = isCurrent ? TextTrimming.None : TextTrimming.CharacterEllipsis,
-            Effect = isCurrent ? ActiveTextShadow : InactiveTextShadow
+            LineHeight = origLineH,
+            MaxHeight = origLineH * 3 + 2,
+            FontWeight = FontWeights.Bold,
+            Foreground = Brushes.White,
+            TextWrapping = TextWrapping.Wrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Effect = ActiveTextShadow
         };
         row.Children.Add(origBlock);
 
+        // 2. Reading guides (Kana / Romaji) placed directly below the original lyric
+        bool isJapanese = _coordinator.SongLanguage == SongLanguage.Japanese;
+        if ((_settings.ReadingMode == ReadingMode.Kana || _settings.ReadingMode == ReadingMode.Both)
+            && isJapanese && !string.IsNullOrWhiteSpace(line.Kana))
+        {
+            double kanaFont = Math.Max(11, baseFont * 0.64);
+            row.Children.Add(new TextBlock
+            {
+                Text = line.Kana,
+                FontSize = kanaFont,
+                FontWeight = FontWeights.Medium,
+                LineHeight = kanaFont * 1.3,
+                MaxHeight = kanaFont * 1.3 * 2 + 2,
+                Margin = new Thickness(0, 2, 0, 0),
+                Foreground = KanaCyanBrush,
+                Opacity = 0.9,
+                TextWrapping = TextWrapping.Wrap,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+        }
+
+        if ((_settings.ReadingMode == ReadingMode.Romaji || _settings.ReadingMode == ReadingMode.Both)
+            && !string.IsNullOrWhiteSpace(line.Romaji))
+        {
+            double romaFont = Math.Max(11, baseFont * (_settings.ReadingMode == ReadingMode.Both ? 0.58 : 0.62));
+            row.Children.Add(new TextBlock
+            {
+                Text = line.Romaji,
+                FontSize = romaFont,
+                FontWeight = FontWeights.Medium,
+                LineHeight = romaFont * 1.3,
+                MaxHeight = romaFont * 1.3 * 2 + 2,
+                Margin = new Thickness(0, 2, 0, 0),
+                Foreground = Brushes.White,
+                Opacity = 0.8,
+                TextWrapping = TextWrapping.Wrap,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+        }
+
+        // 3. Simplified Chinese translation directly below
         if (_settings.ShowTranslation && !string.IsNullOrWhiteSpace(line.Translation))
         {
+            double transFont = Math.Max(12, baseFont * 0.82);
+            double transLineH = transFont * 1.32;
             var transBlock = new TextBlock
             {
                 Text = line.Translation,
-                FontSize = Math.Max(12, baseFont * 0.85),
-                FontWeight = isCurrent ? FontWeights.Medium : FontWeights.Normal,
+                FontSize = transFont,
+                LineHeight = transLineH,
+                MaxHeight = transLineH * 3 + 2,
+                FontWeight = FontWeights.Medium,
                 Foreground = WarmGoldBrush,
-                Opacity = isCurrent ? 0.98 : opacity * 0.9,
-                Margin = new Thickness(0, 1, 0, 0),
-                TextWrapping = isCurrent ? TextWrapping.Wrap : TextWrapping.NoWrap,
-                TextTrimming = isCurrent ? TextTrimming.None : TextTrimming.CharacterEllipsis,
-                Effect = isCurrent ? ActiveTextShadow : InactiveTextShadow
+                Opacity = 0.96,
+                Margin = new Thickness(0, 2, 0, 0),
+                TextWrapping = TextWrapping.Wrap,
+                TextTrimming = TextTrimming.CharacterEllipsis
             };
             row.Children.Add(transBlock);
         }
@@ -644,6 +1146,7 @@ public partial class FloatingLyricsWindow : Window
         {
             if (_didStartDrag || !_coordinator.IsSynced) return;
             e.Handled = true;
+            ClearManualScroll(render: false);
             await _coordinator.SeekToLineAsync(line);
         };
 
@@ -684,21 +1187,85 @@ public partial class FloatingLyricsWindow : Window
     private void CardRoot_MouseEnter(object sender, MouseEventArgs e)
     {
         if (_settings.ClickThroughLocked) return;
-        HoverButtonsPanel.Visibility = Visibility.Visible;
-        ResizeHintText.Visibility = Visibility.Visible;
-        HideButton.Opacity = 0.88;
+        _isHovering = true;
+        HoverToolbarPill.Visibility = Visibility.Visible;
+        ResizeHintText.Visibility = _isUserScrolling ? Visibility.Collapsed : Visibility.Visible;
+        PlaybackControlsBar.Opacity = 0.96;
+        RenderLyrics();
     }
 
     private void CardRoot_MouseLeave(object sender, MouseEventArgs e)
     {
-        HoverButtonsPanel.Visibility = Visibility.Collapsed;
+        _isHovering = false;
+        HoverToolbarPill.Visibility = Visibility.Collapsed;
         ResizeHintText.Visibility = Visibility.Collapsed;
-        HideButton.Opacity = 0.4;
+        PlaybackControlsBar.Opacity = 0.80;
+        RenderLyrics();
     }
+
+    private void CardRoot_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (_settings.ClickThroughLocked || _coordinator.Lines.Count <= 1) return;
+        bool enteredScroll = !_isUserScrolling;
+        _isUserScrolling = true;
+        StopSmoothScroll();
+
+        double target = Math.Clamp(
+            LyricsScrollViewer.VerticalOffset - e.Delta * 0.55,
+            0,
+            LyricsScrollViewer.ScrollableHeight);
+        LyricsScrollViewer.ScrollToVerticalOffset(target);
+        e.Handled = true;
+
+        ScheduleManualScrollReset();
+        if (enteredScroll)
+        {
+            RenderLyrics();
+        }
+    }
+
+    private void ScheduleManualScrollReset()
+    {
+        _scrollResetCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _scrollResetCts = cts;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(3500, cts.Token);
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (!cts.IsCancellationRequested)
+                    {
+                        ClearManualScroll(render: true);
+                    }
+                });
+            }
+            catch (OperationCanceledException) { }
+        });
+    }
+
+    private void ClearManualScroll(bool render)
+    {
+        _scrollResetCts?.Cancel();
+        _scrollResetCts = null;
+        if (_isUserScrolling)
+        {
+            _isUserScrolling = false;
+            if (render) RenderLyrics();
+        }
+        else if (BackToCurrentButton is not null)
+        {
+            BackToCurrentButton.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void BackToCurrentButton_Click(object sender, RoutedEventArgs e) => ClearManualScroll(render: true);
 
     private void CardRoot_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (IsInsideButton(e.OriginalSource as DependencyObject)) return;
+        if (IsInsideInteractiveControl(e.OriginalSource as DependencyObject)) return;
         _isPointerDown = true;
         _didStartDrag = false;
         _pointerDownScreenPos = PointToScreen(e.GetPosition(this));
@@ -730,11 +1297,12 @@ public partial class FloatingLyricsWindow : Window
         _isPointerDown = false;
     }
 
-    private static bool IsInsideButton(DependencyObject? source)
+    private static bool IsInsideInteractiveControl(DependencyObject? source)
     {
         while (source is not null)
         {
             if (source is Button) return true;
+            if (source is FrameworkElement fe && fe.Name == "ProgressBarHitArea") return true;
             source = VisualTreeHelper.GetParent(source);
         }
         return false;
@@ -743,5 +1311,20 @@ public partial class FloatingLyricsWindow : Window
     private void LockButton_Click(object sender, RoutedEventArgs e) => _settings.ClickThroughLocked = true;
     private void SettingsButton_Click(object sender, RoutedEventArgs e) => _onOpenSettings();
     private void HideButton_Click(object sender, RoutedEventArgs e) => _settings.ShowFloatingWindow = false;
-    private void QuitButton_Click(object sender, RoutedEventArgs e) => _onQuit();
+    private async void PrevTrackButton_Click(object sender, RoutedEventArgs e)
+    {
+        AnimateControlTransition(PrevTrackButton, 0.8);
+        await _coordinator.MediaMonitor.PreviousTrackAsync();
+    }
+
+    private async void PlayPauseButton_Click(object sender, RoutedEventArgs e)
+    {
+        await _coordinator.MediaMonitor.TogglePlayPauseAsync();
+    }
+
+    private async void NextTrackButton_Click(object sender, RoutedEventArgs e)
+    {
+        AnimateControlTransition(NextTrackButton, 0.8);
+        await _coordinator.MediaMonitor.NextTrackAsync();
+    }
 }

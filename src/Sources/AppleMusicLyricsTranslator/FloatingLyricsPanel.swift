@@ -1,5 +1,7 @@
 import SwiftUI
 import AppKit
+import Combine
+import QuartzCore
 
 struct ActiveResizeEdges: Equatable {
     var left: Bool = false
@@ -23,16 +25,449 @@ struct ActiveResizeEdges: Equatable {
     }
 }
 
+enum PlaybackControlKind: Equatable {
+    case previous
+    case playPause
+    case next
+}
+
+@MainActor
+final class ResizeHighlightState: ObservableObject {
+    @Published var activeResizeEdges: ActiveResizeEdges = .none
+}
+
+@MainActor
+final class ControlPulseState: ObservableObject {
+    @Published var pulsedControl: PlaybackControlKind? = nil
+
+    func trigger(_ kind: PlaybackControlKind) {
+        pulsedControl = kind
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 170_000_000)
+            if self?.pulsedControl == kind {
+                self?.pulsedControl = nil
+            }
+        }
+    }
+}
+
+/// Isolated lightweight observable for the playback progress bar so 2-4Hz time updates
+/// NEVER invalidate the lyrics list or artwork column.
+@MainActor
+final class PlaybackProgressModel: ObservableObject {
+    @Published private(set) var position: TimeInterval = 0
+    @Published private(set) var duration: TimeInterval = 0
+    @Published var isHoveringBar: Bool = false
+    @Published var scrubRatio: Double? = nil
+    private var cancellables = Set<AnyCancellable>()
+
+    func bind(to musicMonitor: MusicMonitor) {
+        cancellables.removeAll()
+        position = musicMonitor.interpolatedPosition
+        duration = musicMonitor.currentTrack.duration
+
+        musicMonitor.$currentTrack
+            .sink { [weak self] track in
+                guard let self else { return }
+                if abs(self.duration - track.duration) > 0.25 {
+                    self.duration = track.duration
+                }
+                if track.isEmpty {
+                    self.position = 0
+                }
+            }
+            .store(in: &cancellables)
+
+        musicMonitor.positionPublisher
+            .throttle(for: .milliseconds(250), scheduler: RunLoop.main, latest: true)
+            .sink { [weak self] pos in
+                guard let self else { return }
+                if abs(pos - self.position) >= 0.2 || Int(pos) != Int(self.position) {
+                    self.position = pos
+                }
+            }
+            .store(in: &cancellables)
+    }
+}
+
+@MainActor
+final class SmoothScrollController: NSObject {
+    private weak var scrollView: NSScrollView?
+    private weak var observedDocView: NSView?
+    private var docFrameObserver: NSObjectProtocol?
+    private var activeRowRect: CGRect = .zero
+    private var lastTrackKey: String = ""
+    private var lastViewportHeight: CGFloat = 0
+    private var lastDocHeight: CGFloat = 0
+    private var expectedContentHeight: CGFloat = 0
+    private var lastAnchorY: CGFloat = 0.34
+    private var lastSafeTopRatio: CGFloat = 0.0
+    private var targetY: CGFloat = 0
+    private var isAnimating: Bool = false
+    private var lastFrameTimestamp: CFTimeInterval = 0
+    private var displayLink: AnyObject?
+    private var fallbackTimer: Timer?
+    private var deferredSyncWorkItem: DispatchWorkItem?
+    var isUserScrolling: Bool = false
+
+    private struct PendingRequest {
+        let rect: CGRect
+        let trackKey: String
+        let anchorY: CGFloat
+        let safeTopRatio: CGFloat
+        let animated: Bool
+    }
+    private var pendingRequest: PendingRequest?
+
+    deinit {
+        if let observer = docFrameObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func attach(scrollView: NSScrollView) {
+        if self.scrollView !== scrollView {
+            self.scrollView = scrollView
+        }
+        if let docView = scrollView.documentView {
+            observeDocumentViewIfNeeded(docView)
+        }
+        if let pending = pendingRequest {
+            pendingRequest = nil
+            scrollToRowRect(
+                pending.rect,
+                trackKey: pending.trackKey,
+                anchorY: pending.anchorY,
+                safeTopRatio: pending.safeTopRatio,
+                forceAnimated: pending.animated
+            )
+        }
+    }
+
+    private func observeDocumentViewIfNeeded(_ docView: NSView) {
+        guard observedDocView !== docView else { return }
+        if let observer = docFrameObserver {
+            NotificationCenter.default.removeObserver(observer)
+            docFrameObserver = nil
+        }
+        observedDocView = docView
+        lastDocHeight = docView.bounds.height
+        docView.postsFrameChangedNotifications = true
+        docFrameObserver = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification,
+            object: docView,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleDocumentViewFrameChanged()
+            }
+        }
+    }
+
+    private func handleDocumentViewFrameChanged() {
+        guard let scrollView, let docView = scrollView.documentView else { return }
+        let newDocH = docView.bounds.height
+        guard abs(newDocH - lastDocHeight) > 0.5 else { return }
+        lastDocHeight = newDocH
+
+        guard !isUserScrolling, activeRowRect.height > 1 else { return }
+        // Keep the active lyric row locked in place when AI translation expands rows above/below it.
+        reapplyScrollToActiveRow(animated: false)
+    }
+
+    func updateExpectedContentHeight(_ height: CGFloat) {
+        guard height > 10 else { return }
+        let changed = abs(expectedContentHeight - height) > 0.5
+        expectedContentHeight = height
+        guard changed, !isUserScrolling, activeRowRect.height > 1 else { return }
+        scheduleDeferredResync()
+    }
+
+    private func scheduleDeferredResync() {
+        deferredSyncWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isUserScrolling, self.activeRowRect.height > 1 else { return }
+                self.reapplyScrollToActiveRow(animated: false)
+            }
+        }
+        deferredSyncWorkItem = item
+        DispatchQueue.main.async(execute: item)
+    }
+
+    private func computeTargetY(
+        for rect: CGRect,
+        viewportH: CGFloat,
+        docView: NSView,
+        anchorY: CGFloat,
+        safeTopRatio: CGFloat
+    ) -> CGFloat {
+        let docH = docView.bounds.height
+        // Keep the active row safely below the top fade gradient and above bottom clip whenever it fits
+        let safeTop = safeTopRatio > 0 ? (viewportH * safeTopRatio + 4.0) : 0.0
+        var desiredTop = viewportH * anchorY - rect.height * anchorY
+        let maxTopToAvoidBottomClip = viewportH - rect.height - 8.0
+        if maxTopToAvoidBottomClip >= safeTop {
+            desiredTop = min(max(desiredTop, safeTop), maxTopToAvoidBottomClip)
+        } else {
+            desiredTop = max(0, min(safeTop, viewportH - rect.height))
+        }
+
+        let maxY = max(0, docH - viewportH)
+        let rawY: CGFloat
+        if docView.isFlipped {
+            rawY = rect.minY - desiredTop
+        } else {
+            let rowTopFromBottom = docH - rect.minY
+            rawY = rowTopFromBottom - (viewportH - desiredTop)
+        }
+        return min(maxY, max(0, rawY))
+    }
+
+    private func reapplyScrollToActiveRow(animated: Bool) {
+        guard let scrollView, let docView = scrollView.documentView, activeRowRect.height > 1 else { return }
+        let clipView = scrollView.contentView
+        let viewportH = clipView.bounds.height
+        let docH = docView.bounds.height
+        guard viewportH > 10, docH > 0 else { return }
+
+        lastDocHeight = docH
+        let clampedY = computeTargetY(
+            for: activeRowRect,
+            viewportH: viewportH,
+            docView: docView,
+            anchorY: lastAnchorY,
+            safeTopRatio: lastSafeTopRatio
+        )
+        let currentY = clipView.bounds.origin.y
+        if abs(clampedY - currentY) < 0.6 {
+            stopAnimation()
+            return
+        }
+        if !animated {
+            stopAnimation()
+            clipView.scroll(to: NSPoint(x: 0, y: clampedY))
+            scrollView.reflectScrolledClipView(clipView)
+        } else {
+            targetY = clampedY
+            startDisplayLinkIfNeeded(for: scrollView)
+        }
+    }
+
+    func stopAnimation() {
+        isAnimating = false
+        if #available(macOS 14.0, *), let link = displayLink as? CADisplayLink {
+            link.invalidate()
+        }
+        displayLink = nil
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+    }
+
+    func recordActiveRowRect(_ rect: CGRect) {
+        guard rect.height > 1 else { return }
+        activeRowRect = rect
+    }
+
+    func scrollToCurrentRow(trackKey: String, anchorY: CGFloat, safeTopRatio: CGFloat, animated: Bool) {
+        guard activeRowRect.height > 1 else { return }
+        scrollToRowRect(
+            activeRowRect,
+            trackKey: trackKey,
+            anchorY: anchorY,
+            safeTopRatio: safeTopRatio,
+            forceAnimated: animated
+        )
+    }
+
+    func scrollToRowRect(
+        _ rect: CGRect,
+        trackKey: String,
+        anchorY: CGFloat,
+        safeTopRatio: CGFloat,
+        forceAnimated: Bool? = nil
+    ) {
+        guard rect.height > 1 else { return }
+        activeRowRect = rect
+        lastAnchorY = anchorY
+        lastSafeTopRatio = safeTopRatio
+
+        guard let scrollView, let docView = scrollView.documentView else {
+            pendingRequest = PendingRequest(
+                rect: rect,
+                trackKey: trackKey,
+                anchorY: anchorY,
+                safeTopRatio: safeTopRatio,
+                animated: forceAnimated ?? false
+            )
+            return
+        }
+
+        observeDocumentViewIfNeeded(docView)
+
+        let clipView = scrollView.contentView
+        let viewportH = clipView.bounds.height
+        let docH = docView.bounds.height
+        guard viewportH > 10, docH > 0 else {
+            pendingRequest = PendingRequest(
+                rect: rect,
+                trackKey: trackKey,
+                anchorY: anchorY,
+                safeTopRatio: safeTopRatio,
+                animated: forceAnimated ?? false
+            )
+            return
+        }
+
+        let isTrackSwitch = lastTrackKey != trackKey
+        let isFirstLayout = lastTrackKey.isEmpty
+        let heightChanged = lastViewportHeight > 0 && abs(lastViewportHeight - viewportH) > 1.0
+        let docHeightChanged = lastDocHeight > 0 && abs(lastDocHeight - docH) > 1.0
+        lastTrackKey = trackKey
+        lastViewportHeight = viewportH
+        lastDocHeight = docH
+
+        // When AI translation expands rows, SwiftUI's preference update can fire before AppKit
+        // finishes resizing `documentView`. Defer until AppKit commits the new document height
+        // so we never compute a bogus scroll offset against a stale `docH`.
+        let docHeightStale = rect.maxY > docH + 1.0
+            || (expectedContentHeight > 10 && abs(docH - expectedContentHeight) > 1.5)
+        if docHeightStale {
+            scheduleDeferredResync()
+            return
+        }
+
+        let clampedY = computeTargetY(
+            for: rect,
+            viewportH: viewportH,
+            docView: docView,
+            anchorY: anchorY,
+            safeTopRatio: safeTopRatio
+        )
+        let currentY = clipView.bounds.origin.y
+
+        if abs(clampedY - currentY) < 0.6 {
+            stopAnimation()
+            return
+        }
+
+        let shouldAnimate = forceAnimated ?? (!isTrackSwitch && !isFirstLayout && !heightChanged && !docHeightChanged)
+        if !shouldAnimate {
+            stopAnimation()
+            clipView.scroll(to: NSPoint(x: 0, y: clampedY))
+            scrollView.reflectScrolledClipView(clipView)
+            return
+        }
+
+        targetY = clampedY
+        startDisplayLinkIfNeeded(for: scrollView)
+    }
+
+    private func startDisplayLinkIfNeeded(for scrollView: NSScrollView) {
+        if isAnimating { return }
+        isAnimating = true
+        lastFrameTimestamp = CACurrentMediaTime()
+
+        if #available(macOS 14.0, *) {
+            let link = scrollView.displayLink(target: self, selector: #selector(handleDisplayLinkTick))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        } else {
+            let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.stepFrame()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            fallbackTimer = timer
+        }
+    }
+
+    @objc private func handleDisplayLinkTick() {
+        stepFrame()
+    }
+
+    private func stepFrame() {
+        guard isAnimating, let scrollView else {
+            stopAnimation()
+            return
+        }
+        let clipView = scrollView.contentView
+        if let docView = scrollView.documentView {
+            let liveDocH = docView.bounds.height
+            if abs(liveDocH - lastDocHeight) > 0.5 && activeRowRect.height > 1 {
+                lastDocHeight = liveDocH
+                targetY = computeTargetY(
+                    for: activeRowRect,
+                    viewportH: clipView.bounds.height,
+                    docView: docView,
+                    anchorY: lastAnchorY,
+                    safeTopRatio: lastSafeTopRatio
+                )
+            }
+        }
+        let now = CACurrentMediaTime()
+        let dt = min(0.05, max(0.001, now - lastFrameTimestamp))
+        lastFrameTimestamp = now
+
+        let curY = clipView.bounds.origin.y
+        let diff = targetY - curY
+        if abs(diff) < 0.35 {
+            clipView.scroll(to: NSPoint(x: 0, y: targetY))
+            scrollView.reflectScrolledClipView(clipView)
+            stopAnimation()
+            return
+        }
+
+        // Frame-rate-independent smooth exponential ease-out synchronized to 60/120Hz ProMotion VSync
+        let factor = CGFloat(1.0 - exp(-11.5 * dt))
+        let nextY = curY + diff * factor
+        clipView.scroll(to: NSPoint(x: 0, y: nextY))
+        scrollView.reflectScrolledClipView(clipView)
+    }
+}
+
 @MainActor
 final class OverlayUIState: ObservableObject {
     @Published var isHovering = false
     @Published var panelSize: NSSize = NSSize(width: 420, height: 112)
-    @Published var activeResizeEdges: ActiveResizeEdges = .none
+    @Published var isUserScrolling = false {
+        didSet {
+            scrollController.isUserScrolling = isUserScrolling
+        }
+    }
+    @Published var scrollToCurrentToken = 0
+
+    private var scrollResetTask: Task<Void, Never>?
+    let scrollController = SmoothScrollController()
+    var isHoveringProgressBar: Bool = false
+
+    func notifyUserScrolled() {
+        scrollController.stopAnimation()
+        if !isUserScrolling {
+            isUserScrolling = true
+        }
+        scrollResetTask?.cancel()
+        scrollResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.returnToCurrentLine()
+        }
+    }
+
+    func returnToCurrentLine() {
+        scrollResetTask?.cancel()
+        scrollResetTask = nil
+        if isUserScrolling {
+            isUserScrolling = false
+        }
+        scrollToCurrentToken &+= 1
+    }
 }
 
 private enum ToolbarHitTest {
     static func isInTopRightToolbar(location loc: NSPoint, in size: NSSize) -> Bool {
-        loc.y > size.height - 32 && loc.x > size.width - 125 && loc.x < size.width - 10
+        loc.y > size.height - 38 && loc.x > size.width - 114 && loc.x < size.width - 6
     }
 }
 
@@ -85,6 +520,8 @@ final class DraggableResizablePanel: NSPanel {
     private var initialWindowFrame: NSRect = .zero
     var onFrameChanged: ((NSRect) -> Void)?
     var onResizeEdgesChanged: ((ActiveResizeEdges) -> Void)?
+    var onUserScrollActivity: (() -> Void)?
+    var shouldPassThroughMouseDown: (() -> Bool)?
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -119,7 +556,7 @@ final class DraggableResizablePanel: NSPanel {
         case .leftMouseDown:
             let loc = event.locationInWindow
             let size = frame.size
-            if ToolbarHitTest.isInTopRightToolbar(location: loc, in: size) {
+            if ToolbarHitTest.isInTopRightToolbar(location: loc, in: size) || (shouldPassThroughMouseDown?() == true) {
                 dragMode = .none
                 super.sendEvent(event)
                 return
@@ -202,6 +639,13 @@ final class DraggableResizablePanel: NSPanel {
                 super.sendEvent(event)
             }
 
+        case .scrollWheel:
+            if abs(event.scrollingDeltaY) > 0.1 {
+                onUserScrollActivity?()
+            }
+            // Forward directly to native NSScrollView for smooth pixel-accurate flat scrolling
+            super.sendEvent(event)
+
         default:
             super.sendEvent(event)
         }
@@ -216,17 +660,24 @@ final class FloatingLyricsPanelController: NSObject, ObservableObject, NSWindowD
     private var panel: DraggableResizablePanel?
     private var hostingView: NSHostingView<AnyView>?
     private let uiState = OverlayUIState()
+    private let resizeState = ResizeHighlightState()
+    private let controlPulse = ControlPulseState()
+    private let progressModel = PlaybackProgressModel()
     private var autoHideTask: Task<Void, Never>?
     private var isAutoHidden = false
 
     func setup(coordinator: LyricsCoordinator, settings: AppSettings, onOpenSettings: @escaping () -> Void) {
         if panel != nil { return }
+        progressModel.bind(to: coordinator.musicMonitor)
 
         let contentView = FloatingLyricsOverlayView(
             coordinator: coordinator,
             musicMonitor: coordinator.musicMonitor,
             settings: settings,
             uiState: uiState,
+            resizeState: resizeState,
+            controlPulse: controlPulse,
+            progressModel: progressModel,
             onOpenSettings: onOpenSettings
         )
         let targetSize = NSSize(width: 420, height: 112)
@@ -237,7 +688,8 @@ final class FloatingLyricsPanelController: NSObject, ObservableObject, NSWindowD
         container.autoresizingMask = [.width, .height]
         container.onHoverChanged = { [weak uiState] hovering in
             Task { @MainActor in
-                uiState?.isHovering = hovering
+                guard let uiState, uiState.isHovering != hovering else { return }
+                uiState.isHovering = hovering
             }
         }
 
@@ -267,11 +719,20 @@ final class FloatingLyricsPanelController: NSObject, ObservableObject, NSWindowD
         p.contentView = container
         p.onFrameChanged = { [weak uiState, weak hosting] newFrame in
             hosting?.frame = NSRect(origin: .zero, size: newFrame.size)
-            uiState?.panelSize = newFrame.size
+            if let uiState, uiState.panelSize != newFrame.size {
+                uiState.panelSize = newFrame.size
+            }
         }
-        p.onResizeEdgesChanged = { [weak uiState] edges in
-            guard let uiState, uiState.activeResizeEdges != edges else { return }
-            uiState.activeResizeEdges = edges
+        p.onResizeEdgesChanged = { [weak resizeState] edges in
+            guard let resizeState, resizeState.activeResizeEdges != edges else { return }
+            resizeState.activeResizeEdges = edges
+        }
+        p.onUserScrollActivity = { [weak uiState, weak coordinator] in
+            guard let uiState, let coordinator, coordinator.lines.count > 1 else { return }
+            uiState.notifyUserScrolled()
+        }
+        p.shouldPassThroughMouseDown = { [weak uiState] in
+            uiState?.isHoveringProgressBar == true
         }
         container.onMouseMoved = { [weak p] loc in
             p?.updateHoverEdges(at: loc)
@@ -419,87 +880,133 @@ final class FloatingLyricsPanelController: NSObject, ObservableObject, NSWindowD
 
 struct FloatingLyricsOverlayView: View {
     @ObservedObject var coordinator: LyricsCoordinator
-    @ObservedObject var musicMonitor: MusicMonitor
+    let musicMonitor: MusicMonitor
     @ObservedObject var settings: AppSettings
     @ObservedObject var uiState: OverlayUIState
+    let resizeState: ResizeHighlightState
+    let controlPulse: ControlPulseState
+    let progressModel: PlaybackProgressModel
     let onOpenSettings: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     var body: some View {
-        HStack(alignment: .center, spacing: 14) {
-            albumArtworkView
+        let w = uiState.panelSize.width
+        let h = uiState.panelSize.height
+        let outerPadH: CGFloat = min(38, max(16, w * 0.044))
+        let outerPadV: CGFloat = min(28, max(13, h * 0.062))
+        let colSpacing: CGFloat = min(40, max(16, w * 0.046))
+
+        HStack(alignment: .center, spacing: colSpacing) {
+            LeftArtworkColumnView(
+                musicMonitor: musicMonitor,
+                settings: settings,
+                uiState: uiState,
+                controlPulse: controlPulse,
+                progressModel: progressModel,
+                outerPadV: outerPadV
+            )
 
             rightLyricsColumn
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(width: uiState.panelSize.width, height: uiState.panelSize.height)
-        .overlay(alignment: .top) {
+        .padding(.horizontal, outerPadH)
+        .padding(.vertical, outerPadV)
+        .frame(width: w, height: h)
+        .overlay(alignment: .topTrailing) {
             if !settings.clickThroughLocked {
-                HStack(spacing: 10) {
-                    Spacer()
-
-                    if uiState.isHovering {
-                        Button {
-                            settings.clickThroughLocked = true
-                        } label: {
-                            Image(systemName: "lock.open")
-                                .font(.system(size: 11))
-                        }
-                        .buttonStyle(.plain)
-                        .help("锁定穿透（⌘⇧K 或菜单栏解锁）")
-
-                        Button(action: onOpenSettings) {
-                            Image(systemName: "gearshape")
-                                .font(.system(size: 11))
-                        }
-                        .buttonStyle(.plain)
-                        .help("打开设置")
-
-                        Button {
-                            NSApplication.shared.terminate(nil)
-                        } label: {
-                            Image(systemName: "power")
-                                .font(.system(size: 11))
-                        }
-                        .buttonStyle(.plain)
-                        .help("退出软件")
+                // Hover-only frosted utility pill (no accidental Quit icon; ≥24pt targets + VoiceOver labels)
+                HStack(spacing: 4) {
+                    Button {
+                        settings.clickThroughLocked = true
+                    } label: {
+                        Image(systemName: "lock.open")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Circle())
                     }
+                    .buttonStyle(HUDIconButtonStyle())
+                    .help("锁定穿透（⌘⇧K 或菜单栏解锁）")
+                    .accessibilityLabel("锁定鼠标穿透")
+
+                    Button(action: onOpenSettings) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(HUDIconButtonStyle())
+                    .help("打开设置")
+                    .accessibilityLabel("打开设置")
 
                     Button {
                         settings.showFloatingWindow = false
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundColor(.white.opacity(uiState.isHovering ? 0.85 : 0.35))
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(HUDIconButtonStyle())
                     .help("隐藏悬浮窗（⌘⇧L 或菜单栏重新打开）")
+                    .accessibilityLabel("隐藏悬浮窗")
                 }
-                .foregroundColor(.white.opacity(0.85))
-                .padding(.horizontal, 14)
-                .padding(.top, 10)
+                .foregroundColor(.white.opacity(0.92))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule()
+                        .fill(reduceTransparency ? Color(red: 0.14, green: 0.15, blue: 0.19) : Color.black.opacity(0.36))
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(colorSchemeContrast == .increased ? 0.36 : 0.20), lineWidth: 0.75)
+                )
+                .padding(.trailing, 12)
+                .padding(.top, 9)
+                .opacity(uiState.isHovering ? 1.0 : 0.0)
+                .allowsHitTesting(uiState.isHovering)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: uiState.isHovering)
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            if uiState.isHovering && !uiState.activeResizeEdges.isAny && !settings.clickThroughLocked {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 9))
-                    .foregroundColor(.white.opacity(0.45))
-                    .padding(10)
-                    .allowsHitTesting(false)
+            if !settings.clickThroughLocked {
+                BottomTrailingAccessoryView(
+                    uiState: uiState,
+                    resizeState: resizeState,
+                    reduceMotion: reduceMotion,
+                    reduceTransparency: reduceTransparency,
+                    increasedContrast: colorSchemeContrast == .increased
+                )
             }
+        }
+        .onChange(of: coordinator.track.trackKey) { _ in
+            uiState.returnToCurrentLine()
         }
         .overlay {
             if !settings.clickThroughLocked {
-                resizeEdgeHighlightOverlay
+                ResizeEdgeHighlightOverlay(resizeState: resizeState, panelSize: uiState.panelSize)
             }
         }
-        .background(ambientBackground)
+        .background(
+            AmbientBackgroundView(
+                musicMonitor: musicMonitor,
+                panelSize: uiState.panelSize,
+                backgroundOpacity: settings.backgroundOpacity,
+                reduceTransparency: reduceTransparency,
+                increasedContrast: colorSchemeContrast == .increased,
+                reduceMotion: reduceMotion
+            )
+        )
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                .strokeBorder(
+                    Color.white.opacity(colorSchemeContrast == .increased || reduceTransparency ? 0.30 : 0.16),
+                    lineWidth: colorSchemeContrast == .increased ? 1.25 : 1
+                )
         )
         .contextMenu {
             Button("隐藏悬浮窗 (⌘⇧L)") {
@@ -515,151 +1022,6 @@ struct FloatingLyricsOverlayView: View {
             }
         }
         .ignoresSafeArea()
-    }
-
-    @ViewBuilder
-    private var resizeEdgeHighlightOverlay: some View {
-        let edges = uiState.activeResizeEdges
-        let w = uiState.panelSize.width
-        let h = uiState.panelSize.height
-        let hBarLen = min(72, max(24, w * 0.28))
-        let vBarLen = min(64, max(22, h * 0.42))
-        let isCorner = (edges.left || edges.right) && (edges.top || edges.bottom)
-
-        ZStack {
-            if isCorner {
-                cornerArcIndicator(edges: edges)
-                    .transition(.opacity)
-            } else {
-                if edges.left {
-                    Capsule()
-                        .fill(Color.white.opacity(0.8))
-                        .frame(width: 3, height: vBarLen)
-                        .shadow(color: .white.opacity(0.45), radius: 3)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                        .padding(.leading, 3)
-                        .transition(.opacity)
-                }
-                if edges.right {
-                    Capsule()
-                        .fill(Color.white.opacity(0.8))
-                        .frame(width: 3, height: vBarLen)
-                        .shadow(color: .white.opacity(0.45), radius: 3)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                        .padding(.trailing, 3)
-                        .transition(.opacity)
-                }
-                if edges.top {
-                    Capsule()
-                        .fill(Color.white.opacity(0.8))
-                        .frame(width: hBarLen, height: 3)
-                        .shadow(color: .white.opacity(0.45), radius: 3)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .padding(.top, 3)
-                        .transition(.opacity)
-                }
-                if edges.bottom {
-                    Capsule()
-                        .fill(Color.white.opacity(0.8))
-                        .frame(width: hBarLen, height: 3)
-                        .shadow(color: .white.opacity(0.45), radius: 3)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                        .padding(.bottom, 3)
-                        .transition(.opacity)
-                }
-            }
-        }
-        .allowsHitTesting(false)
-        .animation(.easeOut(duration: 0.14), value: uiState.activeResizeEdges)
-    }
-
-    @ViewBuilder
-    private func cornerArcIndicator(edges: ActiveResizeEdges) -> some View {
-        let alignment: Alignment = {
-            switch (edges.left, edges.top) {
-            case (true, true): return .topLeading
-            case (false, true): return .topTrailing
-            case (true, false): return .bottomLeading
-            case (false, false): return .bottomTrailing
-            }
-        }()
-        let startAngle: Angle = {
-            switch (edges.left, edges.top) {
-            case (true, true): return .degrees(180)
-            case (false, true): return .degrees(270)
-            case (true, false): return .degrees(90)
-            case (false, false): return .degrees(0)
-            }
-        }()
-
-        CornerArcShape(startAngle: startAngle, endAngle: startAngle + .degrees(90))
-            .stroke(Color.white.opacity(0.88), style: StrokeStyle(lineWidth: 3, lineCap: .round))
-            .frame(width: 28, height: 28)
-            .shadow(color: .white.opacity(0.5), radius: 4)
-            .padding(4)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
-    }
-
-    @ViewBuilder
-    private var ambientBackground: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.16, green: 0.29, blue: 0.56),
-                    Color(red: 0.26, green: 0.24, blue: 0.46),
-                    Color(red: 0.14, green: 0.23, blue: 0.44)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-
-            if let art = musicMonitor.artworkImage {
-                Image(nsImage: art)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: uiState.panelSize.width, height: uiState.panelSize.height)
-                    .clipped()
-                    .blur(radius: 50)
-                    .scaleEffect(1.25)
-                    .opacity(0.75)
-                    .id(ObjectIdentifier(art))
-                    .transition(.opacity)
-            }
-
-            Color.black.opacity(max(0.22, settings.backgroundOpacity * 0.55))
-        }
-        .frame(width: uiState.panelSize.width, height: uiState.panelSize.height)
-        .clipped()
-        .animation(.easeInOut(duration: 0.45), value: musicMonitor.artworkImage)
-    }
-
-    @ViewBuilder
-    private var albumArtworkView: some View {
-        let artSize = min(140, max(52, uiState.panelSize.height - 28))
-        ZStack {
-            if let art = musicMonitor.artworkImage {
-                Image(nsImage: art)
-                    .resizable()
-                    .scaledToFill()
-                    .id(ObjectIdentifier(art))
-                    .transition(.opacity)
-            } else {
-                LinearGradient(
-                    colors: [Color.white.opacity(0.18), Color.white.opacity(0.06)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .overlay(
-                    Image(systemName: "music.note")
-                        .font(.system(size: max(18, artSize * 0.34), weight: .medium))
-                        .foregroundColor(.white.opacity(0.55))
-                )
-            }
-        }
-        .frame(width: artSize, height: artSize)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .shadow(color: .black.opacity(0.3), radius: 8, y: 4)
-        .animation(.easeInOut(duration: 0.4), value: musicMonitor.artworkImage)
     }
 
     @ViewBuilder
@@ -727,169 +1089,822 @@ struct FloatingLyricsOverlayView: View {
         }
     }
 
-    private struct VisibleLyricItem: Identifiable {
-        let line: LyricLine
-        let isCurrent: Bool
-        let opacity: Double
-        var id: Int { line.id }
-    }
-
     @ViewBuilder
     private var lyricsLinesView: some View {
-        let idx = coordinator.activeLineIndex
-        let rowH = CGFloat(settings.fontSize) * (settings.showTranslation ? 2.15 : 1.35) + 8
-        let availH = max(50, uiState.panelSize.height - 20)
-        let maxLines = max(1, min(7, Int(floor(availH / rowH))))
+        let h = uiState.panelSize.height
+        let isTiny = h < 130
+        let isBrowsing = uiState.isUserScrolling
+        let activeIdx = min(max(0, coordinator.activeLineIndex), max(0, coordinator.lines.count - 1))
+        let anchorY: CGFloat = isTiny ? 0.14 : (h < 185 ? 0.28 : (h < 250 ? 0.34 : 0.36))
+        let topFadeEnd: CGFloat = isTiny ? 0.0 : (h < 250 ? 0.08 : (h < 340 ? 0.13 : 0.18))
+        let bottomFadeStart: CGFloat = isTiny ? 0.84 : (h < 250 ? 0.87 : 0.82)
+        let topPad: CGFloat = isTiny ? 4 : (h < 250 ? max(18, h * 0.22) : max(26, h * 0.34))
+        let bottomPad: CGFloat = max(56, h * 0.64)
+        let rowSpacing: CGFloat = h >= 250 ? 20 : (h >= 175 ? 15 : 10)
+        // Limit cached blur layers strictly to rows near the viewport (saves 50+ offscreen GPU passes)
+        let maxBlurDist = max(4, Int(ceil(h / 55.0)))
+        let baseFont = CGFloat(settings.fontSize)
 
-        let visibleItems: [VisibleLyricItem] = {
-            guard idx >= 0 && idx < coordinator.lines.count else { return [] }
-            var items: [VisibleLyricItem] = []
+        let isHighContrast = colorSchemeContrast == .increased
+        let disableFadeMask = reduceTransparency
 
-            if maxLines == 1 {
-                items.append(VisibleLyricItem(line: coordinator.lines[idx], isCurrent: true, opacity: 1.0))
-                return items
-            }
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: rowSpacing) {
+                Color.clear.frame(height: topPad)
 
-            if maxLines == 2 {
-                items.append(VisibleLyricItem(line: coordinator.lines[idx], isCurrent: true, opacity: 1.0))
-                if idx + 1 < coordinator.lines.count {
-                    items.append(VisibleLyricItem(line: coordinator.lines[idx + 1], isCurrent: false, opacity: 0.52))
-                }
-                return items
-            }
+                ForEach(Array(coordinator.lines.enumerated()), id: \.element.id) { index, line in
+                    let isCurrent = index == activeIdx
+                    let dist = abs(index - activeIdx)
+                    let nearViewport = dist <= maxBlurDist
 
-            let prevCount = max(1, (maxLines - 1) / 3)
-            let nextCount = maxLines - 1 - prevCount
+                    let baseRowOpacity: Double = {
+                        if isCurrent { return 1.0 }
+                        if isBrowsing { return 0.80 }
+                        if index < activeIdx {
+                            return dist == 1 ? 0.30 : max(0.12, 0.24 - Double(dist - 1) * 0.08)
+                        } else {
+                            return max(0.22, 0.56 - Double(dist - 1) * 0.14)
+                        }
+                    }()
+                    let rowOpacity = isHighContrast && !isCurrent ? min(0.92, baseRowOpacity + 0.18) : baseRowOpacity
 
-            let startPrev = max(0, idx - prevCount)
-            for i in startPrev..<idx {
-                let dist = idx - i
-                let fade = max(0.28, 0.56 - Double(dist - 1) * 0.1)
-                items.append(VisibleLyricItem(line: coordinator.lines[i], isCurrent: false, opacity: fade))
-            }
+                    let rawBlur: CGFloat = {
+                        if isCurrent || isBrowsing || !nearViewport || reduceMotion { return 0 }
+                        if index < activeIdx {
+                            return dist == 1 ? 3.0 : min(4.8, 3.0 + CGFloat(dist - 1) * 1.1)
+                        } else {
+                            return min(4.2, 1.5 + CGFloat(dist - 1) * 1.15)
+                        }
+                    }()
+                    let contrastBlur = isHighContrast ? rawBlur * 0.6 : rawBlur
+                    let effectiveBlur = (uiState.isHovering && !isBrowsing) ? contrastBlur * 0.20 : contrastBlur
+                    let rowScale: CGFloat = (isCurrent || reduceMotion) ? 1.0 : (dist == 1 && index > activeIdx ? 0.96 : 0.945)
 
-            items.append(VisibleLyricItem(line: coordinator.lines[idx], isCurrent: true, opacity: 1.0))
-
-            let endNext = min(coordinator.lines.count - 1, idx + nextCount)
-            if idx + 1 <= endNext {
-                for i in (idx + 1)...endNext {
-                    let dist = i - idx
-                    let fade = max(0.28, 0.56 - Double(dist - 1) * 0.1)
-                    items.append(VisibleLyricItem(line: coordinator.lines[i], isCurrent: false, opacity: fade))
-                }
-            }
-            return items
-        }()
-
-        let stack = VStack(alignment: .leading, spacing: 6) {
-            ForEach(visibleItems) { item in
-                lyricRowView(line: item.line, isCurrent: item.isCurrent, opacity: item.opacity)
-                    .id(item.line.id)
-                    .transition(
-                        .asymmetric(
-                            insertion: .move(edge: .bottom)
-                                .combined(with: .opacity)
-                                .combined(with: .scale(scale: 0.94, anchor: .leading)),
-                            removal: .move(edge: .top)
-                                .combined(with: .opacity)
-                                .combined(with: .scale(scale: 0.94, anchor: .leading))
-                        )
+                    EquatableView(content: LyricRowView(
+                        line: line,
+                        isCurrent: isCurrent,
+                        opacity: rowOpacity,
+                        blurRadius: effectiveBlur,
+                        scale: rowScale,
+                        baseFont: baseFont,
+                        readingMode: settings.readingMode,
+                        showTranslation: settings.showTranslation,
+                        isJapaneseTrack: coordinator.isJapaneseTrack,
+                        reduceMotion: reduceMotion,
+                        isSynced: coordinator.isSynced,
+                        onTap: {
+                            uiState.returnToCurrentLine()
+                            if coordinator.isSynced {
+                                coordinator.seekToLine(line)
+                            }
+                        }
+                    ))
+                    .background(
+                        Group {
+                            if isCurrent {
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: ActiveRowFrameKey.self,
+                                        value: geo.frame(in: .named("lyricsContent"))
+                                    )
+                                }
+                            }
+                        }
                     )
-            }
-
-            if case .translating(let progress) = coordinator.status {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini).colorScheme(.dark)
-                    Text(progress)
-                        .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.65))
+                    .id(line.id)
                 }
+
+                if case .translating(let progress) = coordinator.status {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini).colorScheme(.dark)
+                        Text(progress)
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.65))
+                    }
+                }
+
+                Color.clear.frame(height: bottomPad)
+            }
+            .padding(.trailing, 18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .coordinateSpace(name: "lyricsContent")
+            .background(
+                GeometryReader { contentGeo in
+                    Color.clear.preference(
+                        key: LyricsContentHeightKey.self,
+                        value: contentGeo.size.height
+                    )
+                }
+            )
+            .background(ScrollViewFinder(controller: uiState.scrollController))
+            .onPreferenceChange(LyricsContentHeightKey.self) { contentHeight in
+                uiState.scrollController.updateExpectedContentHeight(contentHeight)
+            }
+            .onPreferenceChange(ActiveRowFrameKey.self) { rect in
+                guard rect.height > 1 else { return }
+                if uiState.isUserScrolling {
+                    uiState.scrollController.recordActiveRowRect(rect)
+                    return
+                }
+                uiState.scrollController.scrollToRowRect(
+                    rect,
+                    trackKey: coordinator.track.trackKey,
+                    anchorY: anchorY,
+                    safeTopRatio: disableFadeMask ? 0.0 : topFadeEnd,
+                    forceAnimated: reduceMotion ? false : nil
+                )
+            }
+            .onChange(of: uiState.scrollToCurrentToken) { _ in
+                uiState.scrollController.scrollToCurrentRow(
+                    trackKey: coordinator.track.trackKey,
+                    anchorY: anchorY,
+                    safeTopRatio: disableFadeMask ? 0.0 : topFadeEnd,
+                    animated: !reduceMotion
+                )
+            }
+            .onChange(of: uiState.panelSize.height) { _ in
+                guard !uiState.isUserScrolling else { return }
+                uiState.scrollController.scrollToCurrentRow(
+                    trackKey: coordinator.track.trackKey,
+                    anchorY: anchorY,
+                    safeTopRatio: disableFadeMask ? 0.0 : topFadeEnd,
+                    animated: false
+                )
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .clipped()
-        .animation(.spring(response: 0.42, dampingFraction: 0.84), value: coordinator.activeLineIndex)
-
-        if maxLines >= 3 {
-            stack.mask(
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0.0),
-                        .init(color: .black, location: 0.08),
-                        .init(color: .black, location: 0.92),
-                        .init(color: .clear, location: 1.0)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .mask(
+            LinearGradient(
+                stops: disableFadeMask
+                    ? [
+                        .init(color: .black, location: 0.0),
+                        .init(color: .black, location: 1.0)
+                    ]
+                    : (isTiny
+                        ? [
+                            .init(color: .black, location: 0.0),
+                            .init(color: .black, location: bottomFadeStart),
+                            .init(color: .clear, location: 1.0)
+                        ]
+                        : [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .black.opacity(0.55), location: topFadeEnd * 0.52),
+                            .init(color: .black, location: topFadeEnd),
+                            .init(color: .black, location: bottomFadeStart),
+                            .init(color: .clear, location: 1.0)
+                        ]),
+                startPoint: .top,
+                endPoint: .bottom
             )
-        } else {
-            stack
+        )
+    }
+}
+
+private struct ActiveRowFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next.height > 0 {
+            value = next
+        }
+    }
+}
+
+private struct LyricsContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
+
+/// Persistently attaches the underlying `NSScrollView` to `SmoothScrollController` once per scroll view lifetime.
+private struct ScrollViewFinder: NSViewRepresentable {
+    let controller: SmoothScrollController
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(frame: .zero)
+        v.isHidden = true
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            if let sv = nsView.enclosingScrollView {
+                controller.attach(scrollView: sv)
+            }
+        }
+    }
+}
+
+// MARK: - Isolated High-FPS Subviews
+
+private struct AmbientBackgroundView: View {
+    @ObservedObject var musicMonitor: MusicMonitor
+    let panelSize: NSSize
+    let backgroundOpacity: Double
+    let reduceTransparency: Bool
+    let increasedContrast: Bool
+    let reduceMotion: Bool
+
+    var body: some View {
+        // Adaptive scrim: dark covers stay lush & untouched; bright covers get extra darkening so light text stays crisp
+        let brightBoost = min(0.24, max(0.0, (musicMonitor.ambientLuminance - 0.42) * 0.52))
+        let contrastBoost = increasedContrast ? 0.14 : 0.0
+        let scrimOpacity = min(0.76, max(0.18, backgroundOpacity * 0.48) + brightBoost + contrastBoost)
+
+        ZStack {
+            if reduceTransparency {
+                Color(red: 0.09, green: 0.10, blue: 0.13)
+            } else {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.16, green: 0.29, blue: 0.56),
+                        Color(red: 0.26, green: 0.24, blue: 0.46),
+                        Color(red: 0.14, green: 0.23, blue: 0.44)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+
+                // High-resolution 256px vibrancy-boosted ambient backdrop (0% live GPU blur cost per frame)
+                if let art = musicMonitor.ambientArtworkImage {
+                    Image(nsImage: art)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                        .frame(width: panelSize.width, height: panelSize.height)
+                        .clipped()
+                        .scaleEffect(1.18)
+                        .opacity(0.86)
+                        .id(ObjectIdentifier(art))
+                        .transition(.opacity)
+                }
+
+                // Subtle Apple Music-style luminous glass sheen + adaptive legibility scrim
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(0.09),
+                        Color.clear,
+                        Color.black.opacity(0.16)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+
+                Color.black.opacity(scrimOpacity)
+            }
+        }
+        .frame(width: panelSize.width, height: panelSize.height)
+        .clipped()
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: musicMonitor.ambientArtworkImage)
+    }
+}
+
+private struct LeftArtworkColumnView: View {
+    @ObservedObject var musicMonitor: MusicMonitor
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var uiState: OverlayUIState
+    @ObservedObject var controlPulse: ControlPulseState
+    let progressModel: PlaybackProgressModel
+    let outerPadV: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let w = uiState.panelSize.width
+        let h = uiState.panelSize.height
+        let track = musicMonitor.currentTrack
+        let hasTrack = !track.isEmpty
+
+        let wantControls = settings.showPlaybackControls && h >= 118 && w >= 260
+        let wantMeta = hasTrack && h >= 245 && w >= 380
+        let wantProgress = hasTrack && track.duration > 1 && h >= 290 && w >= 420
+
+        let controlsHeight: CGFloat = wantControls ? min(34, max(22, h * 0.092)) : 0
+        let metaHeight: CGFloat = wantMeta ? (h >= 340 ? 38 : 33) : 0
+        let progressHeight: CGFloat = wantProgress ? 24 : 0
+
+        let metaGap: CGFloat = wantMeta ? min(14, max(9, h * 0.03)) : 0
+        let progressGap: CGFloat = wantProgress ? min(14, max(8, h * 0.028)) : 0
+        let controlsGap: CGFloat = wantControls ? (wantProgress ? min(14, max(8, h * 0.026)) : min(14, max(7, h * 0.035))) : 0
+
+        let maxArtW = max(48, w * (wantMeta ? 0.37 : 0.31))
+        let extraFullH = (wantMeta ? metaHeight + metaGap : 0)
+            + (wantProgress ? progressHeight + progressGap : 0)
+            + (wantControls ? controlsHeight + controlsGap : 0)
+        let candidateArtFull = min(310, min(maxArtW, h - outerPadV * 2 - extraFullH))
+
+        // Gracefully degrade optional rows if window aspect ratio would squish the cover too small
+        let showProgress = wantProgress && candidateArtFull >= 122
+        let extraAfterProgressH = (wantMeta ? metaHeight + metaGap : 0)
+            + (showProgress ? progressHeight + progressGap : 0)
+            + (wantControls ? controlsHeight + controlsGap : 0)
+        let candidateArtMeta = min(310, min(maxArtW, h - outerPadV * 2 - extraAfterProgressH))
+
+        let showMeta = wantMeta && candidateArtMeta >= 106
+        let extraAfterMetaH = (showMeta ? metaHeight + metaGap : 0)
+            + (showProgress ? progressHeight + progressGap : 0)
+            + (wantControls ? controlsHeight + controlsGap : 0)
+        let candidateArtCtrl = min(310, min(maxArtW, h - outerPadV * 2 - extraAfterMetaH))
+
+        let showControls = wantControls && candidateArtCtrl >= 74
+        let finalExtraH = (showMeta ? metaHeight + metaGap : 0)
+            + (showProgress ? progressHeight + progressGap : 0)
+            + (showControls ? controlsHeight + controlsGap : 0)
+        let availHForArt = max(48, h - outerPadV * 2 - finalExtraH)
+        let artSize = min(310, max(48, min(availHForArt, maxArtW)))
+        let cornerRadius = min(16, max(8, artSize * 0.075))
+
+        let isArtworkExpanded = !hasTrack || track.isPlaying
+        let artworkScale: CGFloat = (reduceMotion || isArtworkExpanded) ? 1.0 : 0.86
+        let shadowRadius = min(16, max(6, artSize * 0.06))
+
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack {
+                if let art = musicMonitor.artworkImage {
+                    Image(nsImage: art)
+                        .resizable()
+                        .scaledToFill()
+                        .id(ObjectIdentifier(art))
+                        .transition(.opacity)
+                } else {
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.18), Color.white.opacity(0.06)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .overlay(
+                        Image(systemName: "music.note")
+                            .font(.system(size: max(18, artSize * 0.32), weight: .medium))
+                            .foregroundColor(.white.opacity(0.55))
+                    )
+                }
+            }
+            .frame(width: artSize, height: artSize)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .shadow(
+                color: .black.opacity(isArtworkExpanded ? 0.34 : 0.20),
+                radius: isArtworkExpanded ? shadowRadius : shadowRadius * 0.55,
+                y: isArtworkExpanded ? 5 : 2
+            )
+            .scaleEffect(artworkScale)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.4), value: musicMonitor.artworkImage)
+            .animation(reduceMotion ? nil : .spring(response: 0.44, dampingFraction: 0.72), value: isArtworkExpanded)
+
+            if showMeta {
+                let titleSize = min(15.5, max(12.5, artSize * 0.064))
+                let subSize = min(12.5, max(10.5, artSize * 0.052))
+                let subtitle: String = {
+                    if artSize >= 175 && !track.album.isEmpty && track.album != track.name {
+                        return "\(track.artist) — \(track.album)"
+                    }
+                    return track.artist
+                }()
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(track.name)
+                        .font(.system(size: titleSize, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.94))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: max(11, subSize), weight: .regular))
+                            .foregroundColor(.white.opacity(0.74))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .frame(width: artSize, height: metaHeight, alignment: .leading)
+                .padding(.top, metaGap)
+            }
+
+            if showProgress {
+                PlaybackProgressBarView(
+                    progressModel: progressModel,
+                    uiState: uiState,
+                    width: artSize,
+                    onSeek: { target in
+                        musicMonitor.seek(to: target)
+                    }
+                )
+                .frame(width: artSize, height: progressHeight + 6)
+                .padding(.top, progressGap)
+            }
+
+            if showControls {
+                // Strictly bounded button slots (>=20pt macOS minimum hit region) so controls NEVER overflow artSize
+                let sideSlot = max(20, min(controlsHeight, floor(artSize * 0.27)))
+                let playSlot = max(24, min(controlsHeight + 4, floor(artSize * 0.32)))
+                let freeSpace = max(0, artSize - sideSlot * 2 - playSlot)
+                let btnSpacing = min(30, max(2, freeSpace * 0.36))
+                let sideIconSize = min(18, max(11, sideSlot * 0.56))
+                let playIconSize = min(24, max(13, playSlot * 0.66))
+                let btnOpacity = uiState.isHovering ? 0.96 : 0.82
+                let isPlaying = track.isPlaying
+
+                HStack(spacing: btnSpacing) {
+                    Button {
+                        controlPulse.trigger(.previous)
+                        musicMonitor.previousTrack()
+                    } label: {
+                        Image(systemName: "backward.fill")
+                            .font(.system(size: sideIconSize, weight: .semibold))
+                            .opacity(controlPulse.pulsedControl == .previous ? 0.42 : 1.0)
+                            .scaleEffect(controlPulse.pulsedControl == .previous ? 0.88 : 1.0)
+                            .frame(width: sideSlot, height: max(22, controlsHeight))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .animation(.easeOut(duration: 0.18), value: controlPulse.pulsedControl)
+                    .help("上一首")
+                    .accessibilityLabel("上一首")
+
+                    Button {
+                        controlPulse.trigger(.playPause)
+                        musicMonitor.togglePlayPause()
+                    } label: {
+                        ZStack {
+                            Image(systemName: "pause.fill")
+                                .font(.system(size: playIconSize, weight: .bold))
+                                .opacity(isPlaying ? (controlPulse.pulsedControl == .playPause ? 0.55 : 1.0) : 0.0)
+                                .scaleEffect(isPlaying ? (controlPulse.pulsedControl == .playPause ? 0.88 : 1.0) : 0.6)
+
+                            Image(systemName: "play.fill")
+                                .font(.system(size: playIconSize, weight: .bold))
+                                .opacity(isPlaying ? 0.0 : (controlPulse.pulsedControl == .playPause ? 0.55 : 1.0))
+                                .scaleEffect(isPlaying ? 0.6 : (controlPulse.pulsedControl == .playPause ? 0.88 : 1.0))
+                        }
+                        .frame(width: playSlot, height: max(22, controlsHeight))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .animation(.easeInOut(duration: 0.22), value: isPlaying)
+                    .animation(.easeOut(duration: 0.16), value: controlPulse.pulsedControl)
+                    .help(isPlaying ? "暂停" : "播放")
+                    .accessibilityLabel(isPlaying ? "暂停" : "播放")
+
+                    Button {
+                        controlPulse.trigger(.next)
+                        musicMonitor.nextTrack()
+                    } label: {
+                        Image(systemName: "forward.fill")
+                            .font(.system(size: sideIconSize, weight: .semibold))
+                            .opacity(controlPulse.pulsedControl == .next ? 0.42 : 1.0)
+                            .scaleEffect(controlPulse.pulsedControl == .next ? 0.88 : 1.0)
+                            .frame(width: sideSlot, height: max(22, controlsHeight))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .animation(.easeOut(duration: 0.18), value: controlPulse.pulsedControl)
+                    .help("下一首")
+                    .accessibilityLabel("下一首")
+                }
+                .foregroundColor(.white.opacity(btnOpacity))
+                .shadow(color: .black.opacity(0.28), radius: 2, y: 1)
+                .frame(width: artSize, height: max(22, controlsHeight), alignment: .center)
+                .padding(.top, controlsGap)
+                .animation(.easeOut(duration: 0.15), value: uiState.isHovering)
+            }
+        }
+        .frame(width: artSize)
+    }
+}
+
+/// Apple Music-style interactive progress bar with hover thickening, live drag-scrub preview,
+/// 20pt hit region, and 11pt legible monospaced timestamps.
+private struct PlaybackProgressBarView: View {
+    @ObservedObject var progressModel: PlaybackProgressModel
+    let uiState: OverlayUIState
+    let width: CGFloat
+    let onSeek: (TimeInterval) -> Void
+
+    var body: some View {
+        let dur = max(1.0, progressModel.duration)
+        let activeRatio: Double = {
+            if let scrub = progressModel.scrubRatio {
+                return max(0, min(1, scrub))
+            }
+            return max(0, min(1, progressModel.position / dur))
+        }()
+        let displayedPos = activeRatio * dur
+        let remaining = max(0, dur - displayedPos)
+        let isEngaged = progressModel.isHoveringBar || progressModel.scrubRatio != nil
+        let barHeight: CGFloat = isEngaged ? 6.5 : 4.5
+        let fillW = max(barHeight, width * CGFloat(activeRatio))
+
+        VStack(spacing: 3) {
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(isEngaged ? 0.28 : 0.22))
+                    .frame(width: width, height: barHeight)
+
+                Capsule()
+                    .fill(Color.white.opacity(isEngaged ? 0.94 : 0.78))
+                    .frame(width: fillW, height: barHeight)
+
+                if isEngaged {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 9, height: 9)
+                        .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                        .offset(x: min(max(0, fillW - 4.5), max(0, width - 9)))
+                }
+            }
+            .frame(width: width, height: 20, alignment: .center)
+            .contentShape(Rectangle())
+            .animation(.easeOut(duration: 0.16), value: isEngaged)
+            .onHover { hovering in
+                uiState.isHoveringProgressBar = hovering
+                if progressModel.isHoveringBar != hovering {
+                    progressModel.isHoveringBar = hovering
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let frac = max(0, min(1, Double(value.location.x / max(1, width))))
+                        progressModel.scrubRatio = frac
+                    }
+                    .onEnded { value in
+                        let frac = max(0, min(1, Double(value.location.x / max(1, width))))
+                        progressModel.scrubRatio = nil
+                        onSeek(frac * dur)
+                    }
+            )
+            .help("点击或拖动进度条跳转播放位置")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("播放进度")
+            .accessibilityValue("\(Self.formatTime(displayedPos)) / \(Self.formatTime(dur))")
+
+            HStack {
+                Text(Self.formatTime(displayedPos))
+                Spacer()
+                Text("-\(Self.formatTime(remaining))")
+            }
+            .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .foregroundColor(.white.opacity(isEngaged ? 0.88 : 0.72))
         }
     }
 
+    private static func formatTime(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded(.down)))
+        let mins = total / 60
+        let secs = total % 60
+        return String(format: "%d:%02d", mins, secs)
+    }
+}
+
+private struct BottomTrailingAccessoryView: View {
+    @ObservedObject var uiState: OverlayUIState
+    @ObservedObject var resizeState: ResizeHighlightState
+    let reduceMotion: Bool
+    let reduceTransparency: Bool
+    let increasedContrast: Bool
+
+    var body: some View {
+        if uiState.isUserScrolling {
+            Button {
+                uiState.returnToCurrentLine()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("回到当前")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundColor(.white.opacity(0.95))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .frame(minHeight: 24)
+                .background(
+                    Capsule()
+                        .fill(reduceTransparency ? Color(red: 0.16, green: 0.17, blue: 0.22) : Color.black.opacity(0.38))
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(increasedContrast ? 0.42 : 0.26), lineWidth: 0.75)
+                )
+                .contentShape(Capsule())
+            }
+            .buttonStyle(HUDIconButtonStyle())
+            .padding(.trailing, 14)
+            .padding(.bottom, 12)
+            .accessibilityLabel("回到当前播放歌词")
+            .transition(reduceMotion ? .identity : .opacity)
+        } else if uiState.isHovering && !resizeState.activeResizeEdges.isAny {
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 9))
+                .foregroundColor(.white.opacity(0.45))
+                .padding(10)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct HUDIconButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                Circle()
+                    .fill(Color.white.opacity(configuration.isPressed ? 0.22 : 0.0))
+            )
+            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
+            .opacity(configuration.isPressed ? 0.85 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+private struct ResizeEdgeHighlightOverlay: View {
+    @ObservedObject var resizeState: ResizeHighlightState
+    let panelSize: NSSize
+
+    var body: some View {
+        let edges = resizeState.activeResizeEdges
+        let w = panelSize.width
+        let h = panelSize.height
+        let hBarLen = min(72, max(24, w * 0.28))
+        let vBarLen = min(64, max(22, h * 0.42))
+        let isCorner = (edges.left || edges.right) && (edges.top || edges.bottom)
+
+        ZStack {
+            if isCorner {
+                cornerArcIndicator(edges: edges)
+                    .transition(.opacity)
+            } else {
+                if edges.left {
+                    Capsule()
+                        .fill(Color.white.opacity(0.8))
+                        .frame(width: 3, height: vBarLen)
+                        .shadow(color: .white.opacity(0.45), radius: 3)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .padding(.leading, 3)
+                        .transition(.opacity)
+                }
+                if edges.right {
+                    Capsule()
+                        .fill(Color.white.opacity(0.8))
+                        .frame(width: 3, height: vBarLen)
+                        .shadow(color: .white.opacity(0.45), radius: 3)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                        .padding(.trailing, 3)
+                        .transition(.opacity)
+                }
+                if edges.top {
+                    Capsule()
+                        .fill(Color.white.opacity(0.8))
+                        .frame(width: hBarLen, height: 3)
+                        .shadow(color: .white.opacity(0.45), radius: 3)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .padding(.top, 3)
+                        .transition(.opacity)
+                }
+                if edges.bottom {
+                    Capsule()
+                        .fill(Color.white.opacity(0.8))
+                        .frame(width: hBarLen, height: 3)
+                        .shadow(color: .white.opacity(0.45), radius: 3)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .padding(.bottom, 3)
+                        .transition(.opacity)
+                }
+            }
+        }
+        .allowsHitTesting(false)
+        .animation(.easeOut(duration: 0.14), value: edges)
+    }
+
     @ViewBuilder
-    private func lyricRowView(line: LyricLine, isCurrent: Bool, opacity: Double) -> some View {
-        let baseFont = CGFloat(settings.fontSize)
+    private func cornerArcIndicator(edges: ActiveResizeEdges) -> some View {
+        let alignment: Alignment = {
+            switch (edges.left, edges.top) {
+            case (true, true): return .topLeading
+            case (false, true): return .topTrailing
+            case (true, false): return .bottomLeading
+            case (false, false): return .bottomTrailing
+            }
+        }()
+        let startAngle: Angle = {
+            switch (edges.left, edges.top) {
+            case (true, true): return .degrees(180)
+            case (false, true): return .degrees(270)
+            case (true, false): return .degrees(90)
+            case (false, false): return .degrees(0)
+            }
+        }()
+
+        CornerArcShape(startAngle: startAngle, endAngle: startAngle + .degrees(90))
+            .stroke(Color.white.opacity(0.88), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+            .frame(width: 28, height: 28)
+            .shadow(color: .white.opacity(0.5), radius: 4)
+            .padding(4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+    }
+}
+
+/// Equatable lyric row with authentic Apple Music progressive optical depth-of-field blur
+/// on visible rows only, constant font weight (zero text re-layout), and smooth GPU transitions.
+private struct LyricRowView: View, Equatable {
+    let line: LyricLine
+    let isCurrent: Bool
+    let opacity: Double
+    let blurRadius: CGFloat
+    let scale: CGFloat
+    let baseFont: CGFloat
+    let readingMode: ReadingMode
+    let showTranslation: Bool
+    let isJapaneseTrack: Bool
+    let reduceMotion: Bool
+    let isSynced: Bool
+    let onTap: () -> Void
+
+    static func == (lhs: LyricRowView, rhs: LyricRowView) -> Bool {
+        lhs.line == rhs.line
+            && lhs.isCurrent == rhs.isCurrent
+            && abs(lhs.opacity - rhs.opacity) < 0.005
+            && abs(lhs.blurRadius - rhs.blurRadius) < 0.05
+            && abs(lhs.scale - rhs.scale) < 0.001
+            && lhs.baseFont == rhs.baseFont
+            && lhs.readingMode == rhs.readingMode
+            && lhs.showTranslation == rhs.showTranslation
+            && lhs.isJapaneseTrack == rhs.isJapaneseTrack
+            && lhs.reduceMotion == rhs.reduceMotion
+            && lhs.isSynced == rhs.isSynced
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            if isCurrent {
-                switch settings.readingMode {
-                case .none:
-                    EmptyView()
-                case .kana:
-                    if coordinator.isJapaneseTrack, let kana = line.kana, !kana.isEmpty {
-                        Text(kana)
-                            .font(.system(size: max(11, baseFont * 0.66), weight: .regular))
-                            .foregroundColor(.cyan.opacity(0.9))
-                            .multilineTextAlignment(.leading)
-                    }
-                case .romaji:
-                    if let romaji = line.romaji, !romaji.isEmpty {
-                        Text(romaji)
-                            .font(.system(size: max(11, baseFont * 0.64), weight: .regular, design: .rounded))
-                            .foregroundColor(.cyan.opacity(0.88))
-                            .multilineTextAlignment(.leading)
-                    }
-                case .both:
-                    if coordinator.isJapaneseTrack, let kana = line.kana, !kana.isEmpty {
-                        Text(kana)
-                            .font(.system(size: max(11, baseFont * 0.65), weight: .regular))
-                            .foregroundColor(.cyan.opacity(0.9))
-                            .multilineTextAlignment(.leading)
-                    }
-                    if let romaji = line.romaji, !romaji.isEmpty {
-                        Text(romaji)
-                            .font(.system(size: max(10, baseFont * 0.58), weight: .regular, design: .rounded))
-                            .foregroundColor(.white.opacity(0.65))
-                            .multilineTextAlignment(.leading)
-                    }
+            Text(line.original)
+                .font(.system(size: baseFont, weight: .bold))
+                .foregroundColor(.white)
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .shadow(color: isCurrent ? .black.opacity(0.30) : .clear, radius: isCurrent ? 2.5 : 0, y: isCurrent ? 1 : 0)
+
+            switch readingMode {
+            case .none:
+                EmptyView()
+            case .kana:
+                if isJapaneseTrack, let kana = line.kana, !kana.isEmpty {
+                    Text(kana)
+                        .font(.system(size: max(11, baseFont * 0.64), weight: .medium))
+                        .foregroundColor(.cyan.opacity(0.9))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            case .romaji:
+                if let romaji = line.romaji, !romaji.isEmpty {
+                    Text(romaji)
+                        .font(.system(size: max(11, baseFont * 0.62), weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.84))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            case .both:
+                if isJapaneseTrack, let kana = line.kana, !kana.isEmpty {
+                    Text(kana)
+                        .font(.system(size: max(11, baseFont * 0.62), weight: .medium))
+                        .foregroundColor(.cyan.opacity(0.88))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let romaji = line.romaji, !romaji.isEmpty {
+                    Text(romaji)
+                        .font(.system(size: max(11, baseFont * 0.58), weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.76))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            Text(line.original)
-                .font(.system(size: baseFont, weight: isCurrent ? .bold : .semibold))
-                .foregroundColor(.white.opacity(isCurrent ? 1.0 : opacity))
-                .lineLimit(isCurrent ? nil : 1)
-                .multilineTextAlignment(.leading)
-                .shadow(color: .black.opacity(isCurrent ? 0.35 : 0.15), radius: 2, y: 1)
-
-            if settings.showTranslation, let zh = line.translation, !zh.isEmpty {
+            if showTranslation, let zh = line.translation, !zh.isEmpty {
                 Text(zh)
-                    .font(.system(size: max(12, baseFont * 0.85), weight: isCurrent ? .medium : .regular))
-                    .foregroundColor(Color(red: 1.0, green: 0.93, blue: 0.68).opacity(isCurrent ? 0.98 : opacity * 0.9))
-                    .lineLimit(isCurrent ? nil : 1)
+                    .font(.system(size: max(12, baseFont * 0.82), weight: .medium))
+                    .foregroundColor(Color(red: 1.0, green: 0.93, blue: 0.68).opacity(0.96))
+                    .lineLimit(3)
                     .multilineTextAlignment(.leading)
-                    .shadow(color: .black.opacity(isCurrent ? 0.3 : 0.12), radius: 2, y: 1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .shadow(color: isCurrent ? .black.opacity(0.24) : .clear, radius: isCurrent ? 2 : 0, y: isCurrent ? 1 : 0)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .opacity(opacity)
+        .blur(radius: blurRadius)
+        .scaleEffect(scale, anchor: .leading)
         .contentShape(Rectangle())
-        .scaleEffect(isCurrent ? 1.0 : 0.92, anchor: .leading)
-        .onTapGesture {
-            if coordinator.isSynced {
-                coordinator.seekToLine(line)
-            }
-        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.30), value: opacity)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.30), value: blurRadius)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.30), value: scale)
+        .onTapGesture(perform: onTap)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(isSynced ? "点击跳转到此句" : "")
     }
 }
 

@@ -39,6 +39,27 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <Style x:Key="PlaybackIconButton" TargetType="Button">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="#EBFFFFFF" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="2" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="Transparent" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter x:Name="IconContent" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="IconContent" Property="Opacity" Value="0.45" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </Window.Resources>
 
     <Border x:Name="CardRoot"
@@ -48,6 +69,7 @@
             ClipToBounds="True"
             MouseEnter="CardRoot_MouseEnter"
             MouseLeave="CardRoot_MouseLeave"
+            PreviewMouseWheel="CardRoot_PreviewMouseWheel"
             PreviewMouseLeftButtonDown="CardRoot_PreviewMouseLeftButtonDown"
             PreviewMouseMove="CardRoot_PreviewMouseMove"
             PreviewMouseLeftButtonUp="CardRoot_PreviewMouseLeftButtonUp">
@@ -85,84 +107,240 @@
                 </Image.Effect>
             </Image>
 
-            <Rectangle x:Name="DarkOverlayRect" Fill="Black" Opacity="0.4" IsHitTestVisible="False" />
+            <Rectangle IsHitTestVisible="False">
+                <Rectangle.Fill>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                        <GradientStop Color="#17FFFFFF" Offset="0" />
+                        <GradientStop Color="#00FFFFFF" Offset="0.48" />
+                        <GradientStop Color="#28000000" Offset="1" />
+                    </LinearGradientBrush>
+                </Rectangle.Fill>
+            </Rectangle>
 
-            <!-- Main Compact Layout: Left Cover + Right Adaptive Lyrics -->
-            <Grid Margin="14,10,14,10">
+            <Rectangle x:Name="DarkOverlayRect" Fill="Black" Opacity="0.36" IsHitTestVisible="False" />
+
+            <!-- Main Compact Layout: Left Adaptive Cover + Playback Controls + Right Adaptive Lyrics -->
+            <Grid x:Name="MainContentGrid" Margin="14,10,14,10">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="14" />
+                    <ColumnDefinition x:Name="ColumnGap" Width="14" />
                     <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
 
-                <!-- Left Square Album Artwork -->
-                <Border x:Name="ArtworkFrame"
-                        Grid.Column="0"
-                        Width="84"
-                        Height="84"
-                        VerticalAlignment="Center"
-                        CornerRadius="10"
-                        ClipToBounds="True">
-                    <Border.Background>
-                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                            <GradientStop Color="#2EFFFFFF" Offset="0" />
-                            <GradientStop Color="#10FFFFFF" Offset="1" />
-                        </LinearGradientBrush>
-                    </Border.Background>
-                    <Border.Effect>
-                        <DropShadowEffect Color="Black" BlurRadius="10" ShadowDepth="3" Opacity="0.32" />
-                    </Border.Effect>
-                    <Grid>
-                        <TextBlock x:Name="ArtworkPlaceholderIcon"
-                                   Text="♪"
-                                   FontSize="28"
-                                   Foreground="#8CFFFFFF"
-                                   HorizontalAlignment="Center"
-                                   VerticalAlignment="Center" />
-                        <Image x:Name="AlbumArtworkImage"
-                               Stretch="UniformToFill"
-                               RenderOptions.BitmapScalingMode="HighQuality" />
-                    </Grid>
-                </Border>
+                <!-- Left Adaptive Square Album Artwork + Optional Meta/Progress + Playback Controls -->
+                <StackPanel x:Name="LeftColumnPanel" Grid.Column="0" VerticalAlignment="Center" HorizontalAlignment="Center">
+                    <Border x:Name="ArtworkFrame"
+                            Width="84"
+                            Height="84"
+                            HorizontalAlignment="Center"
+                            CornerRadius="10"
+                            ClipToBounds="True">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                <GradientStop Color="#2EFFFFFF" Offset="0" />
+                                <GradientStop Color="#10FFFFFF" Offset="1" />
+                            </LinearGradientBrush>
+                        </Border.Background>
+                        <Border.Effect>
+                            <DropShadowEffect Color="Black" BlurRadius="10" ShadowDepth="3" Opacity="0.32" />
+                        </Border.Effect>
+                        <Grid>
+                            <TextBlock x:Name="ArtworkPlaceholderIcon"
+                                       Text="♪"
+                                       FontSize="28"
+                                       Foreground="#8CFFFFFF"
+                                       HorizontalAlignment="Center"
+                                       VerticalAlignment="Center" />
+                            <Image x:Name="AlbumArtworkImage"
+                                   Stretch="UniformToFill"
+                                   RenderOptions.BitmapScalingMode="HighQuality" />
+                        </Grid>
+                    </Border>
 
-                <!-- Right Adaptive Multi-line Scrolling Lyrics -->
+                    <!-- Track Title & Artist (shown automatically when window height/width allow) -->
+                    <StackPanel x:Name="TrackMetaPanel"
+                                Visibility="Collapsed"
+                                Width="84"
+                                Margin="0,10,0,0"
+                                HorizontalAlignment="Left">
+                        <TextBlock x:Name="TrackTitleText"
+                                   FontSize="14"
+                                   FontWeight="SemiBold"
+                                   Foreground="#F0FFFFFF"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="TrackSubtitleText"
+                                   FontSize="11.5"
+                                   Margin="0,2,0,0"
+                                   Foreground="#BDFFFFFF"
+                                   TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+
+                    <!-- Interactive Apple Music-style Progress Bar (shown on larger windows) -->
+                    <StackPanel x:Name="ProgressBarPanel"
+                                Visibility="Collapsed"
+                                Width="84"
+                                Margin="0,10,0,0"
+                                HorizontalAlignment="Left">
+                        <Grid x:Name="ProgressBarHitArea"
+                              Height="20"
+                              Background="Transparent"
+                              Cursor="Hand"
+                              ToolTip="点击或拖动进度条跳转播放位置"
+                              MouseEnter="ProgressBarHitArea_MouseEnter"
+                              MouseLeave="ProgressBarHitArea_MouseLeave"
+                              MouseLeftButtonDown="ProgressBarHitArea_MouseLeftButtonDown"
+                              MouseMove="ProgressBarHitArea_MouseMove"
+                              MouseLeftButtonUp="ProgressBarHitArea_MouseLeftButtonUp">
+                            <Border x:Name="ProgressBarTrack"
+                                    Height="4.5"
+                                    CornerRadius="2.25"
+                                    Background="#38FFFFFF"
+                                    VerticalAlignment="Center" />
+                            <Border x:Name="ProgressBarFill"
+                                    Width="4.5"
+                                    Height="4.5"
+                                    CornerRadius="2.25"
+                                    Background="#C8FFFFFF"
+                                    HorizontalAlignment="Left"
+                                    VerticalAlignment="Center" />
+                        </Grid>
+                        <Grid Margin="0,2,0,0">
+                            <TextBlock x:Name="ElapsedTimeText"
+                                       Text="0:00"
+                                       FontSize="11"
+                                       Foreground="#B8FFFFFF"
+                                       HorizontalAlignment="Left" />
+                            <TextBlock x:Name="RemainingTimeText"
+                                       Text="-0:00"
+                                       FontSize="11"
+                                       Foreground="#B8FFFFFF"
+                                       HorizontalAlignment="Right" />
+                        </Grid>
+                    </StackPanel>
+
+                    <!-- Playback Controls directly below Album Artwork (strictly bounded within Artwork width) -->
+                    <UniformGrid x:Name="PlaybackControlsBar"
+                                 Rows="1"
+                                 Columns="3"
+                                 Width="84"
+                                 Height="24"
+                                 Margin="0,6,0,0"
+                                 HorizontalAlignment="Center"
+                                 Opacity="0.80">
+                        <Button x:Name="PrevTrackButton"
+                                Content="⏮"
+                                Style="{StaticResource PlaybackIconButton}"
+                                FontSize="13"
+                                ToolTip="上一首"
+                                Click="PrevTrackButton_Click" />
+                        <Button x:Name="PlayPauseButton"
+                                Content="▶"
+                                Style="{StaticResource PlaybackIconButton}"
+                                FontSize="15"
+                                ToolTip="播放 / 暂停"
+                                Click="PlayPauseButton_Click" />
+                        <Button x:Name="NextTrackButton"
+                                Content="⏭"
+                                Style="{StaticResource PlaybackIconButton}"
+                                FontSize="13"
+                                ToolTip="下一首"
+                                Click="NextTrackButton_Click" />
+                    </UniformGrid>
+                </StackPanel>
+
+                <!-- Right Continuous Flat-Scroll Lyrics -->
                 <Grid x:Name="LyricsViewport"
                       Grid.Column="2"
                       VerticalAlignment="Stretch"
                       ClipToBounds="True">
-                    <StackPanel x:Name="LyricsStackPanel"
-                                VerticalAlignment="Center"
-                                HorizontalAlignment="Stretch" />
+                    <ScrollViewer x:Name="LyricsScrollViewer"
+                                  VerticalScrollBarVisibility="Hidden"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  PanningMode="VerticalOnly"
+                                  CanContentScroll="False">
+                        <StackPanel x:Name="LyricsStackPanel"
+                                    VerticalAlignment="Top"
+                                    HorizontalAlignment="Stretch"
+                                    Margin="0,0,18,0" />
+                    </ScrollViewer>
                 </Grid>
             </Grid>
 
-            <!-- Top-Right Overlay Toolbar (Always-visible subtle Close button + Hover tools) -->
-            <StackPanel Orientation="Horizontal"
-                        HorizontalAlignment="Right"
-                        VerticalAlignment="Top"
-                        Margin="0,8,12,0"
-                        Panel.ZIndex="10">
-                <StackPanel x:Name="HoverButtonsPanel" Orientation="Horizontal" Visibility="Collapsed">
+            <!-- Top-Right Hover-Only Frosted Utility Pill (Lock / Settings / Hide; Quit stays in Tray & ContextMenu) -->
+            <Border x:Name="HoverToolbarPill"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Top"
+                    Margin="0,9,12,0"
+                    Padding="5,3"
+                    CornerRadius="14"
+                    Background="#5C000000"
+                    BorderBrush="#33FFFFFF"
+                    BorderThickness="0.8"
+                    Visibility="Collapsed"
+                    Panel.ZIndex="10">
+                <StackPanel Orientation="Horizontal">
                     <Button Content="🔓"
+                            Width="24"
+                            Height="24"
                             Style="{StaticResource ToolbarIconButton}"
                             ToolTip="锁定鼠标穿透（Ctrl+Shift+K 或托盘解锁）"
                             Click="LockButton_Click" />
                     <Button Content="⚙"
+                            Width="24"
+                            Height="24"
+                            Margin="2,0,0,0"
                             Style="{StaticResource ToolbarIconButton}"
                             ToolTip="打开设置 / 搜词"
                             Click="SettingsButton_Click" />
-                    <Button Content="⏻"
+                    <Button x:Name="HideButton"
+                            Content="✕"
+                            Width="24"
+                            Height="24"
+                            Margin="2,0,0,0"
                             Style="{StaticResource ToolbarIconButton}"
-                            ToolTip="退出软件"
-                            Click="QuitButton_Click" />
+                            ToolTip="隐藏悬浮窗（Ctrl+Shift+L 或托盘重新打开）"
+                            Click="HideButton_Click" />
                 </StackPanel>
-                <Button x:Name="HideButton"
-                        Content="✕"
-                        Style="{StaticResource ToolbarIconButton}"
-                        Opacity="0.4"
-                        ToolTip="隐藏悬浮窗（Ctrl+Shift+L 或托盘重新打开）"
-                        Click="HideButton_Click" />
-            </StackPanel>
+            </Border>
+
+            <!-- Return-to-current pill shown while scrolling lyrics manually -->
+            <Button x:Name="BackToCurrentButton"
+                    Content="↩ 回到当前"
+                    FontSize="11"
+                    Foreground="#F2FFFFFF"
+                    Background="#61000000"
+                    BorderBrush="#42FFFFFF"
+                    BorderThickness="0.8"
+                    Padding="10,4"
+                    MinHeight="24"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Bottom"
+                    Margin="0,0,12,10"
+                    Cursor="Hand"
+                    Visibility="Collapsed"
+                    Panel.ZIndex="10"
+                    Click="BackToCurrentButton_Click">
+                <Button.Template>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="PillBg"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="12"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="PillBg" Property="Background" Value="#80000000" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="PillBg" Property="Opacity" Value="0.82" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Button.Template>
+            </Button>
 
             <!-- Subtle Bottom-Right Resize Grip Hint on Hover -->
             <TextBlock x:Name="ResizeHintText"

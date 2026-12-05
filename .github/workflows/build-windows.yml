@@ -46,7 +46,7 @@ jobs:
         run: |
           Get-ChildItem publish-win-x64
           $tag = "${{ github.event.inputs.release_tag }}"
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v1.2.1" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v1.2.2" }
           $zipName = "AppleMusicLyricsTranslator-Windows-x64-$tag.zip"
           Compress-Archive -Path "publish-win-x64/AppleMusicLyricsTranslator.exe" -DestinationPath $zipName -Force
           $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()

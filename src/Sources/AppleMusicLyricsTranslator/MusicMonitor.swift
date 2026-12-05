@@ -1,23 +1,78 @@
 import Foundation
 import AppKit
+import Combine
+import CoreImage
 
 @MainActor
 final class MusicMonitor: ObservableObject {
     @Published private(set) var currentTrack: TrackInfo = .idle
-    @Published private(set) var interpolatedPosition: TimeInterval = 0
     @Published private(set) var permissionErrorMessage: String?
     @Published private(set) var artworkImage: NSImage?
+    @Published private(set) var ambientArtworkImage: NSImage?
+    @Published private(set) var ambientLuminance: Double = 0.25
+
+    /// Plain non-@Published playback position + dedicated publisher so 10Hz ticks NEVER trigger SwiftUI redraws.
+    private(set) var interpolatedPosition: TimeInterval = 0
+    let positionPublisher = PassthroughSubject<TimeInterval, Never>()
 
     private let scriptQueue = DispatchQueue(label: "com.applemusic.lyrics.applescript", qos: .userInitiated)
+    private let controlQueue = DispatchQueue(label: "com.applemusic.lyrics.control", qos: .userInteractive)
     private var pollTimer: Timer?
     private var currentPollInterval: TimeInterval = 0
     private var interpolationTimer: Timer?
     private var distributedObservers: [NSObjectProtocol] = []
     private var lastSyncDate: Date = Date()
     private var lastSyncedPosition: TimeInterval = 0
+    private var optimisticPlayState: Bool?
+    private var optimisticPlayStateUntil: Date = .distantPast
     private var isQueryInFlight = false
     private var artworkTask: Task<Void, Never>?
     private var loadedArtworkTrackKey: String = ""
+
+    /// Lazily compiles and caches control scripts strictly on `controlQueue` and ONLY for the active player,
+    /// so macOS never prompts "Where is Spotify?" on Macs without Spotify installed.
+    private final class ControlScriptRunner: @unchecked Sendable {
+        private var cache: [String: NSAppleScript] = [:]
+
+        func run(targetAppName: String, command: String) {
+            let key = "\(targetAppName):\(command)"
+            var errorDict: NSDictionary?
+            if let cached = cache[key] {
+                _ = cached.executeAndReturnError(&errorDict)
+                return
+            }
+            let source = "tell application \"\(targetAppName)\" to \(command)"
+            if let script = NSAppleScript(source: source) {
+                script.compileAndReturnError(&errorDict)
+                if errorDict == nil {
+                    cache[key] = script
+                    _ = script.executeAndReturnError(&errorDict)
+                }
+            }
+        }
+    }
+
+    /// Lazily compiles and caches poll scripts strictly on `scriptQueue` and ONLY for running players,
+    /// avoiding 1Hz AppleScript recompilation overhead and never prompting for uninstalled players.
+    private final class PollScriptCache: @unchecked Sendable {
+        private var cache: [MediaPlayerSource: NSAppleScript] = [:]
+
+        func script(for player: MediaPlayerSource, source: String) -> NSAppleScript? {
+            if let existing = cache[player] {
+                return existing
+            }
+            guard let created = NSAppleScript(source: source) else { return nil }
+            var err: NSDictionary?
+            created.compileAndReturnError(&err)
+            if err == nil {
+                cache[player] = created
+            }
+            return created
+        }
+    }
+
+    private let controlRunner = ControlScriptRunner()
+    private let pollScriptCache = PollScriptCache()
 
     private nonisolated static let appleMusicScriptSource = """
     if application "Music" is running then
@@ -115,14 +170,7 @@ final class MusicMonitor: ObservableObject {
             distributedObservers.append(obs)
         }
 
-        schedulePollTimer(interval: 1.0)
-
-        interpolationTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.tickInterpolation()
-            }
-        }
-
+        schedulePollTimer(interval: 1.5)
         refreshNow()
     }
 
@@ -134,6 +182,25 @@ final class MusicMonitor: ObservableObject {
         pollTimer?.invalidate()
         pollTimer = nil
         currentPollInterval = 0
+        stopInterpolationTimer()
+    }
+
+    private func setInterpolationTimerActive(_ active: Bool) {
+        if active {
+            guard interpolationTimer == nil else { return }
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.tickInterpolation()
+                }
+            }
+            timer.tolerance = 0.03
+            interpolationTimer = timer
+        } else {
+            stopInterpolationTimer()
+        }
+    }
+
+    private func stopInterpolationTimer() {
         interpolationTimer?.invalidate()
         interpolationTimer = nil
     }
@@ -142,11 +209,14 @@ final class MusicMonitor: ObservableObject {
         guard abs(interval - currentPollInterval) > 0.05 else { return }
         pollTimer?.invalidate()
         currentPollInterval = interval
-        pollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshNow()
             }
         }
+        // Coalesce background wakeups with OS timer windows to save battery
+        timer.tolerance = interval * 0.25
+        pollTimer = timer
     }
 
     func refreshNow() {
@@ -154,8 +224,9 @@ final class MusicMonitor: ObservableObject {
         isQueryInFlight = true
 
         let preferredPlayer = currentTrack.player
+        let pollCache = self.pollScriptCache
         scriptQueue.async { [weak self] in
-            let result = Self.executeCombinedMediaQuery(preferredPlayer: preferredPlayer)
+            let result = Self.executeCombinedMediaQuery(preferredPlayer: preferredPlayer, pollCache: pollCache)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isQueryInFlight = false
@@ -174,7 +245,7 @@ final class MusicMonitor: ObservableObject {
         let clamped = max(0, currentTrack.duration > 0 ? min(position, currentTrack.duration) : position)
         lastSyncedPosition = clamped
         lastSyncDate = Date()
-        interpolatedPosition = clamped
+        updateInterpolatedPosition(clamped)
 
         let targetAppName: String
         switch currentTrack.player {
@@ -204,71 +275,125 @@ final class MusicMonitor: ObservableObject {
     }
 
     func togglePlayPause() {
+        // Optimistic zero-latency UI update + freeze/resume local position immediately
+        let nextPlaying = !currentTrack.isPlaying
+        optimisticPlayState = nextPlaying
+        optimisticPlayStateUntil = Date().addingTimeInterval(0.9)
+        lastSyncedPosition = interpolatedPosition
+        lastSyncDate = Date()
+
+        currentTrack = TrackInfo(
+            name: currentTrack.name,
+            artist: currentTrack.artist,
+            album: currentTrack.album,
+            duration: currentTrack.duration,
+            position: interpolatedPosition,
+            isPlaying: nextPlaying,
+            isRunning: currentTrack.isRunning,
+            embeddedLyrics: currentTrack.embeddedLyrics,
+            player: currentTrack.player,
+            artworkURL: currentTrack.artworkURL
+        )
+        setInterpolationTimerActive(nextPlaying)
+
         runControlCommand("playpause")
     }
 
     func previousTrack() {
+        optimisticPlayState = nil
+        optimisticPlayStateUntil = .distantPast
         runControlCommand("previous track")
     }
 
     func nextTrack() {
+        optimisticPlayState = nil
+        optimisticPlayStateUntil = .distantPast
         runControlCommand("next track")
     }
 
     private func runControlCommand(_ command: String) {
         let targetAppName = currentTrack.player == .spotify ? "Spotify" : "Music"
-        let source = """
-        if application "\(targetAppName)" is running then
-            tell application "\(targetAppName)" to \(command)
-        end if
-        """
-        scriptQueue.async { [weak self] in
-            var errorDict: NSDictionary?
-            if let script = NSAppleScript(source: source) {
-                _ = script.executeAndReturnError(&errorDict)
-            }
+        let runner = self.controlRunner
+        controlQueue.async { [weak self] in
+            runner.run(targetAppName: targetAppName, command: command)
             Task { @MainActor [weak self] in
                 self?.refreshNow()
             }
         }
     }
 
+    private func updateInterpolatedPosition(_ value: TimeInterval) {
+        guard abs(value - interpolatedPosition) >= 0.015 else { return }
+        interpolatedPosition = value
+        positionPublisher.send(value)
+    }
+
     private func tickInterpolation() {
         guard currentTrack.isPlaying else { return }
         let elapsed = Date().timeIntervalSince(lastSyncDate)
         let candidate = lastSyncedPosition + elapsed
-        if currentTrack.duration > 0 {
-            interpolatedPosition = min(candidate, currentTrack.duration)
-        } else {
-            interpolatedPosition = candidate
-        }
+        let next = currentTrack.duration > 0 ? min(candidate, currentTrack.duration) : candidate
+        updateInterpolatedPosition(next)
     }
 
     private func handleQueryResult(_ result: Result<TrackInfo, MusicScriptError>) {
         switch result {
-        case .success(let track):
-            permissionErrorMessage = nil
+        case .success(var track):
+            if permissionErrorMessage != nil {
+                permissionErrorMessage = nil
+            }
+            let now = Date()
+
+            // Respect optimistic play/pause toggle briefly so an in-flight poll doesn't flicker the icon back
+            if let expectedPlaying = optimisticPlayState {
+                if track.isPlaying == expectedPlaying || now >= optimisticPlayStateUntil {
+                    optimisticPlayState = nil
+                    optimisticPlayStateUntil = .distantPast
+                } else if track.trackKey == currentTrack.trackKey {
+                    track = TrackInfo(
+                        name: track.name,
+                        artist: track.artist,
+                        album: track.album,
+                        duration: track.duration,
+                        position: interpolatedPosition,
+                        isPlaying: expectedPlaying,
+                        isRunning: track.isRunning,
+                        embeddedLyrics: track.embeddedLyrics,
+                        player: track.player,
+                        artworkURL: track.artworkURL
+                    )
+                }
+            }
+
             let trackChanged = track.trackKey != currentTrack.trackKey || track.player != currentTrack.player
             let stateChanged = track.isPlaying != currentTrack.isPlaying || track.isRunning != currentTrack.isRunning
+            let metaChanged = trackChanged || stateChanged
+                || track.album != currentTrack.album
+                || abs(track.duration - currentTrack.duration) > 0.5
+                || track.artworkURL != currentTrack.artworkURL
+                || track.embeddedLyrics != currentTrack.embeddedLyrics
 
-            if trackChanged || stateChanged || track != currentTrack {
+            // Never publish currentTrack solely for 0.8s position ticks (prevents continuous SwiftUI re-diffs)
+            if metaChanged {
                 currentTrack = track
             }
 
             if track.isPlaying {
-                schedulePollTimer(interval: 0.8)
+                schedulePollTimer(interval: 1.5)
+                setInterpolationTimerActive(true)
             } else if track.isRunning {
                 schedulePollTimer(interval: 3.0)
+                setInterpolationTimerActive(false)
             } else {
                 schedulePollTimer(interval: 4.5)
+                setInterpolationTimerActive(false)
             }
 
-            let now = Date()
             let drift = abs(track.position - interpolatedPosition)
             if trackChanged || !track.isPlaying || drift > 0.35 {
                 lastSyncedPosition = track.position
                 lastSyncDate = now
-                interpolatedPosition = track.position
+                updateInterpolatedPosition(track.position)
             }
 
             if trackChanged || (loadedArtworkTrackKey != track.trackKey && !track.isEmpty) {
@@ -276,6 +401,8 @@ final class MusicMonitor: ObservableObject {
                     loadedArtworkTrackKey = ""
                     artworkTask?.cancel()
                     artworkImage = nil
+                    ambientArtworkImage = nil
+                    ambientLuminance = 0.25
                 } else {
                     loadedArtworkTrackKey = track.trackKey
                     loadArtwork(for: track)
@@ -284,8 +411,11 @@ final class MusicMonitor: ObservableObject {
         case .failure(let error):
             switch error {
             case .permissionDenied(let msg):
-                permissionErrorMessage = msg
+                if permissionErrorMessage != msg {
+                    permissionErrorMessage = msg
+                }
                 schedulePollTimer(interval: 4.0)
+                setInterpolationTimerActive(false)
             case .scriptError:
                 break
             }
@@ -298,7 +428,8 @@ final class MusicMonitor: ObservableObject {
     }
 
     private nonisolated static func executeCombinedMediaQuery(
-        preferredPlayer: MediaPlayerSource
+        preferredPlayer: MediaPlayerSource,
+        pollCache: PollScriptCache
     ) -> Result<TrackInfo, MusicScriptError> {
         // Check running state cheaply via NSRunningApplication first so we never prompt for closed apps
         let runningApps = NSWorkspace.shared.runningApplications
@@ -309,7 +440,7 @@ final class MusicMonitor: ObservableObject {
         var permError: String?
 
         if musicRunning {
-            switch querySingleApp(source: appleMusicScriptSource, player: .appleMusic) {
+            switch querySingleApp(source: appleMusicScriptSource, player: .appleMusic, pollCache: pollCache) {
             case .success(let info):
                 candidates.append(info)
             case .failure(.permissionDenied(let msg)):
@@ -320,7 +451,7 @@ final class MusicMonitor: ObservableObject {
         }
 
         if spotifyRunning {
-            switch querySingleApp(source: spotifyScriptSource, player: .spotify) {
+            switch querySingleApp(source: spotifyScriptSource, player: .spotify, pollCache: pollCache) {
             case .success(let info):
                 candidates.append(info)
             case .failure(.permissionDenied(let msg)):
@@ -355,10 +486,11 @@ final class MusicMonitor: ObservableObject {
 
     private nonisolated static func querySingleApp(
         source: String,
-        player: MediaPlayerSource
+        player: MediaPlayerSource,
+        pollCache: PollScriptCache
     ) -> Result<TrackInfo, MusicScriptError> {
         var errorDict: NSDictionary?
-        guard let script = NSAppleScript(source: source) else {
+        guard let script = pollCache.script(for: player, source: source) else {
             return .failure(.scriptError("无法创建 AppleScript"))
         }
         let descriptor = script.executeAndReturnError(&errorDict)
@@ -412,6 +544,106 @@ final class MusicMonitor: ObservableObject {
         ))
     }
 
+    private nonisolated static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    /// Pre-scales cover artwork (max 600px), pre-renders a vibrant 256px Apple Music-style ambient backdrop,
+    /// and computes average perceptual luminance ONCE per song off the main thread (0% per-frame GPU cost).
+    private nonisolated static func prepareArtworkImages(from data: Data) -> (display: CGImage, ambient: CGImage?, luminance: Double)? {
+        guard let ciImage = CIImage(data: data) else { return nil }
+        let extent = ciImage.extent
+        guard extent.width > 0 && extent.height > 0 else { return nil }
+
+        let maxDim = max(extent.width, extent.height)
+        let displayCI: CIImage
+        if maxDim > 600 {
+            let scale = 600.0 / maxDim
+            displayCI = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        } else {
+            displayCI = ciImage
+        }
+        guard let displayCG = ciContext.createCGImage(displayCI, from: displayCI.extent) else { return nil }
+
+        // Render high-resolution 256px ambient mesh with boosted vibrancy so blurred backdrop stays lush & luminous
+        let ambientScale = 256.0 / maxDim
+        var ambientCI = ciImage.transformed(by: CGAffineTransform(scaleX: ambientScale, y: ambientScale))
+        let ambientExtent = ambientCI.extent
+
+        if let colorFilter = CIFilter(name: "CIColorControls") {
+            colorFilter.setValue(ambientCI, forKey: kCIInputImageKey)
+            colorFilter.setValue(1.38, forKey: kCIInputSaturationKey)
+            colorFilter.setValue(1.06, forKey: kCIInputContrastKey)
+            colorFilter.setValue(0.02, forKey: kCIInputBrightnessKey)
+            if let boosted = colorFilter.outputImage {
+                ambientCI = boosted
+            }
+        }
+
+        // Compute average Rec.709 luminance once via CIAreaAverage so bright covers get extra legibility scrim
+        var avgLuminance = 0.25
+        if let avgFilter = CIFilter(name: "CIAreaAverage") {
+            avgFilter.setValue(ambientCI, forKey: kCIInputImageKey)
+            avgFilter.setValue(CIVector(cgRect: ambientExtent), forKey: kCIInputExtentKey)
+            if let avgOut = avgFilter.outputImage {
+                var pixel = [UInt8](repeating: 0, count: 4)
+                ciContext.render(
+                    avgOut,
+                    toBitmap: &pixel,
+                    rowBytes: 4,
+                    bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                    format: .RGBA8,
+                    colorSpace: CGColorSpaceCreateDeviceRGB()
+                )
+                let r = Double(pixel[0]) / 255.0
+                let g = Double(pixel[1]) / 255.0
+                let b = Double(pixel[2]) / 255.0
+                avgLuminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            }
+        }
+
+        let clamped = ambientCI.clampedToExtent()
+        let ambientCG: CGImage?
+        if let blurFilter = CIFilter(name: "CIGaussianBlur") {
+            blurFilter.setValue(clamped, forKey: kCIInputImageKey)
+            blurFilter.setValue(34.0, forKey: kCIInputRadiusKey)
+            if let blurred = blurFilter.outputImage?.cropped(to: ambientExtent) {
+                ambientCG = ciContext.createCGImage(blurred, from: ambientExtent)
+            } else {
+                ambientCG = nil
+            }
+        } else {
+            ambientCG = nil
+        }
+
+        return (displayCG, ambientCG, avgLuminance)
+    }
+
+    private func applyArtworkData(_ data: Data, targetKey: String) async {
+        let prepared = await Task.detached(priority: .utility) {
+            Self.prepareArtworkImages(from: data)
+        }.value
+
+        guard !Task.isCancelled, loadedArtworkTrackKey == targetKey else { return }
+        if let prepared {
+            self.artworkImage = NSImage(
+                cgImage: prepared.display,
+                size: NSSize(width: prepared.display.width, height: prepared.display.height)
+            )
+            self.ambientLuminance = prepared.luminance
+            if let amb = prepared.ambient {
+                self.ambientArtworkImage = NSImage(
+                    cgImage: amb,
+                    size: NSSize(width: amb.width, height: amb.height)
+                )
+            } else {
+                self.ambientArtworkImage = self.artworkImage
+            }
+        } else if let fallback = NSImage(data: data) {
+            self.artworkImage = fallback
+            self.ambientArtworkImage = fallback
+            self.ambientLuminance = 0.25
+        }
+    }
+
     private func loadArtwork(for track: TrackInfo) {
         artworkTask?.cancel()
         let targetKey = track.trackKey
@@ -420,17 +652,17 @@ final class MusicMonitor: ObservableObject {
             // 1. Direct artwork URL (Spotify provides HTTPS artwork URL directly)
             if !track.artworkURL.isEmpty, let directURL = URL(string: track.artworkURL) {
                 if let (data, _) = try? await URLSession.shared.data(from: directURL),
+                   !data.isEmpty,
                    !Task.isCancelled,
-                   self?.loadedArtworkTrackKey == targetKey,
-                   let img = NSImage(data: data) {
-                    self?.artworkImage = img
+                   self?.loadedArtworkTrackKey == targetKey {
+                    await self?.applyArtworkData(data, targetKey: targetKey)
                     return
                 }
             }
 
             // 2. Local Apple Music artwork raw data via AppleScript
             if track.player == .appleMusic {
-                let embeddedImage: NSImage? = await withCheckedContinuation { continuation in
+                let embeddedData: Data? = await withCheckedContinuation { continuation in
                     self?.scriptQueue.async {
                         let source = """
                         if application "Music" is running then
@@ -442,25 +674,23 @@ final class MusicMonitor: ObservableObject {
                         end if
                         """
                         var errorDict: NSDictionary?
-                        var img: NSImage?
+                        var rawData: Data?
                         if let script = NSAppleScript(source: source) {
                             let desc = script.executeAndReturnError(&errorDict)
                             if errorDict == nil {
                                 let data = desc.data
                                 if !data.isEmpty {
-                                    img = NSImage(data: data)
+                                    rawData = data
                                 }
                             }
                         }
-                        continuation.resume(returning: img)
+                        continuation.resume(returning: rawData)
                     }
                 }
 
                 if Task.isCancelled { return }
-                if let embeddedImage {
-                    if self?.loadedArtworkTrackKey == targetKey {
-                        self?.artworkImage = embeddedImage
-                    }
+                if let embeddedData {
+                    await self?.applyArtworkData(embeddedData, targetKey: targetKey)
                     return
                 }
             }
@@ -472,6 +702,7 @@ final class MusicMonitor: ObservableObject {
                   var comps = URLComponents(string: "https://itunes.apple.com/search") else {
                 if self?.loadedArtworkTrackKey == targetKey {
                     self?.artworkImage = nil
+                    self?.ambientArtworkImage = nil
                 }
                 return
             }
@@ -497,20 +728,20 @@ final class MusicMonitor: ObservableObject {
                     let highRes = rawUrl.replacingOccurrences(of: "100x100bb", with: "600x600bb")
                     if let imgUrl = URL(string: highRes) {
                         let (imgData, _) = try await URLSession.shared.data(from: imgUrl)
-                        if !Task.isCancelled,
-                           self?.loadedArtworkTrackKey == targetKey,
-                           let img = NSImage(data: imgData) {
-                            self?.artworkImage = img
+                        if !imgData.isEmpty, !Task.isCancelled, self?.loadedArtworkTrackKey == targetKey {
+                            await self?.applyArtworkData(imgData, targetKey: targetKey)
                             return
                         }
                     }
                 }
                 if !Task.isCancelled, self?.loadedArtworkTrackKey == targetKey {
                     self?.artworkImage = nil
+                    self?.ambientArtworkImage = nil
                 }
             } catch {
                 if !Task.isCancelled, self?.loadedArtworkTrackKey == targetKey {
                     self?.artworkImage = nil
+                    self?.ambientArtworkImage = nil
                 }
             }
         }

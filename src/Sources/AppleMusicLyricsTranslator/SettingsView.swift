@@ -2,7 +2,11 @@ import SwiftUI
 
 @MainActor
 final class SettingsViewModel: ObservableObject {
-    @Published var selectedTab = 0
+    @Published var selectedTab: Int {
+        didSet {
+            UserDefaults.standard.set(selectedTab, forKey: "settingsSelectedTab")
+        }
+    }
     @Published var testStatus: String = ""
     @Published var isTesting = false
     @Published var cacheSummary: String = "计算中…"
@@ -10,7 +14,22 @@ final class SettingsViewModel: ObservableObject {
     @Published var searchQuery: String = ""
     @Published var searchResults: [LyricSearchCandidate] = []
     @Published var isSearching = false
+    @Published var hasSearched = false
     @Published var pastedLRC: String = ""
+
+    init() {
+        let saved = UserDefaults.standard.integer(forKey: "settingsSelectedTab")
+        self.selectedTab = (0...2).contains(saved) ? saved : 0
+    }
+
+    var currentPaneTitle: String {
+        switch selectedTab {
+        case 0: return "翻译引擎"
+        case 1: return "浮窗外观"
+        case 2: return "搜词 / 导入"
+        default: return "设置"
+        }
+    }
 }
 
 struct SettingsView: View {
@@ -44,7 +63,7 @@ struct SettingsView: View {
 
     private var translationTab: some View {
         Form {
-            Section("模型提供方") {
+            Section {
                 Picker("预设服务", selection: Binding(
                     get: { settings.providerPreset },
                     set: { settings.applyPreset($0) }
@@ -58,7 +77,7 @@ struct SettingsView: View {
                 TextField("Model 名称", text: $settings.modelName)
 
                 if settings.providerPreset.requiresAPIKey {
-                    SecureField("API Key（仅当前用户可读本地保存）", text: $settings.apiKey)
+                    SecureField("API Key", text: $settings.apiKey)
                 }
 
                 HStack {
@@ -79,6 +98,14 @@ struct SettingsView: View {
                             .foregroundColor(vm.testStatus.contains("成功") ? .green : .red)
                             .lineLimit(2)
                     }
+                }
+            } header: {
+                Text("模型提供方")
+            } footer: {
+                if settings.providerPreset.requiresAPIKey {
+                    Text("API Key 仅保存在本机当前用户目录（权限 0600），不会上传至第三方。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
             }
 
@@ -127,6 +154,7 @@ struct SettingsView: View {
                 Toggle("暂停或退出音乐 5 秒后自动隐藏", isOn: $settings.autoHideWhenPaused)
                 Toggle("锁定浮窗（鼠标点击穿透）", isOn: $settings.clickThroughLocked)
                 Toggle("启用全局快捷键（⌘⇧L 显隐 / ⌘⇧K 切换穿透）", isOn: $settings.enableGlobalHotkeys)
+                Toggle("封面下方显示播放控制按钮（上一首 / 播放暂停 / 下一首）", isOn: $settings.showPlaybackControls)
                 Toggle("显示中文翻译", isOn: $settings.showTranslation)
 
                 Picker("注音模式", selection: Binding(
@@ -161,9 +189,15 @@ struct SettingsView: View {
             HStack {
                 TextField("输入歌名或歌手搜索 LRC 歌词", text: $vm.searchQuery)
                     .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        if !vm.isSearching && !vm.searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+                            performManualSearch()
+                        }
+                    }
                 Button("搜索") {
                     performManualSearch()
                 }
+                .buttonStyle(.borderedProminent)
                 .disabled(vm.isSearching || vm.searchQuery.trimmingCharacters(in: .whitespaces).isEmpty)
 
                 if coordinator.hasManualOverride {
@@ -177,6 +211,11 @@ struct SettingsView: View {
             if vm.isSearching {
                 ProgressView("正在检索网易云音乐与 LRCLIB 歌词…")
                     .controlSize(.small)
+            } else if vm.hasSearched && vm.searchResults.isEmpty {
+                Text("未找到匹配的歌词，请尝试简化歌名或使用外语原名重试。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .padding(.vertical, 6)
             }
 
             if !vm.searchResults.isEmpty {
@@ -219,6 +258,7 @@ struct SettingsView: View {
                 Button("应用粘贴歌词") {
                     coordinator.applyManualLyrics(rawText: vm.pastedLRC, source: .manual)
                 }
+                .buttonStyle(.borderedProminent)
                 .disabled(vm.pastedLRC.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -246,6 +286,7 @@ struct SettingsView: View {
 
     private func performManualSearch() {
         vm.isSearching = true
+        vm.hasSearched = true
         let q = vm.searchQuery
         Task {
             vm.searchResults = await LyricsFetcher.searchCandidates(query: q)

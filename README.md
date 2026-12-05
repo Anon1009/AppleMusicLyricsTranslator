@@ -21,13 +21,13 @@ AppleMusicLyricsTranslator/
 ## 快速下载与使用
 
 ### macOS（Apple Silicon / macOS 13.0+，仅支持 Apple Music 与 Spotify）
-1. 前往 [Releases](../../releases) 下载 `AppleMusicLyricsTranslator-macOS-v1.2.1.zip` 解压（或点击 `Code → Download ZIP` 解压，根目录直接可见 `AppleMusicLyricsTranslator.app`）。
+1. 前往 [Releases](../../releases) 下载 `AppleMusicLyricsTranslator-macOS-v1.2.2.zip` 解压（或点击 `Code → Download ZIP` 解压，根目录直接可见 `AppleMusicLyricsTranslator.app`）。
 2. 将 `AppleMusicLyricsTranslator.app` 拖入「应用程序」文件夹后双击打开。
    - 若系统提示“无法验证开发者”（未签名公证），请右键应用 →「打开」，或在 `系统设置 → 隐私与安全性` 点击「仍要打开」。
 3. 首次读取 Apple Music 或 Spotify 时，在弹出的**自动化权限**请求中点击「允许」。
 
 ### Windows（Windows 10 19041+ / Windows 11 x64）
-1. 前往 [Releases](../../releases) 下载 `AppleMusicLyricsTranslator-Windows-x64-v1.2.1.zip` 解压，里面仅包含单个独立的 `AppleMusicLyricsTranslator.exe`（无需额外安装 .NET 运行时）。
+1. 前往 [Releases](../../releases) 下载 `AppleMusicLyricsTranslator-Windows-x64-v1.2.2.zip` 解压，里面仅包含单个独立的 `AppleMusicLyricsTranslator.exe`（无需额外安装 .NET 运行时）。
 2. 双击运行后，右键右下角系统托盘图标 → **设置 / 搜词…** 配置翻译引擎即可。
    - 通过 Windows 系统媒体控制（SMTC）默认白名单兼容 **Apple Music**、**Spotify**、**网易云音乐** 与 **QQ 音乐**（也可在设置中切换兼容所有 Windows 系统媒体播放器）。
    - 全局快捷键为 `Ctrl+Shift+L`（显隐浮窗）与 `Ctrl+Shift+K`（切换鼠标穿透），四边/四角支持 Windows 原生缩放光标。

@@ -95,32 +95,114 @@ enum LyricsFetcher {
             let origLower = "\(originalTitle) \(originalAlbum)".lowercased()
             let candLower = "\(candidateTitle) \(candidateArtists.joined(separator: " "))".lowercased()
 
-            let unwantedTokens = [
+            let unwantedSubstrings = [
                 "instrumental", "off vocal", "off-vocal", "karaoke", "ringtone",
                 "marimba", "8-bit", "8 bit", "music box", "lullaby",
-                "伴奏", "纯音乐", "消音", "翻唱", "cover", "dj版", "dj remix", "メロディー"
+                "english ver", "eng ver", "japanese ver", "jp ver", "jpn ver",
+                "chinese ver", "korean ver", "dome live", "sped up", "slowed", "nightcore",
+                "伴奏", "纯音乐", "消音", "翻唱", "dj版", "dj remix", "メロディー",
+                "ライブ", "现场版", "演唱会"
             ]
-            for token in unwantedTokens {
+            for token in unwantedSubstrings {
                 if candLower.contains(token) && !origLower.contains(token) {
+                    return true
+                }
+            }
+
+            let origTokens = Self.wordTokens("\(originalTitle) \(originalAlbum)")
+            let candTokens = Self.wordTokens(candidateTitle)
+            let unwantedWords = ["live", "cover", "remix", "acoustic", "concert", "unplugged"]
+            for word in unwantedWords {
+                if candTokens.contains(word) && !origTokens.contains(word) {
                     return true
                 }
             }
             return false
         }
 
-        func titleMatchScore(title: String, aliases: [String] = []) -> Double {
-            let candidateVariants = ([title] + aliases)
+        struct TitleMatchDetail {
+            let score: Double
+            let isPrimaryMatch: Bool
+            let matchesOriginalDirectly: Bool
+        }
+
+        func titleMatchDetail(title: String, aliases: [String] = []) -> TitleMatchDetail {
+            let primaryVariants = (Self.splitBilingualSegments(title) + [LRCParser.normalizeQuery(title), title])
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+            var primaryBest = 0.0
+            for cand in primaryVariants {
+                for valid in validTitles {
+                    primaryBest = max(primaryBest, Self.similarityScore(cand, valid))
+                    if primaryBest >= 1.0 { break }
+                }
+                if primaryBest >= 1.0 { break }
+            }
+
+            let origVariants = [LRCParser.normalizeQuery(originalTitle), originalTitle]
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            var directOrigBest = 0.0
+            for cand in primaryVariants {
+                for orig in origVariants {
+                    directOrigBest = max(directOrigBest, Self.similarityScore(cand, orig))
+                    if directOrigBest >= 1.0 { break }
+                }
+                if directOrigBest >= 1.0 { break }
+            }
+
+            if primaryBest >= 0.6 {
+                return TitleMatchDetail(
+                    score: primaryBest,
+                    isPrimaryMatch: true,
+                    matchesOriginalDirectly: directOrigBest >= 0.85
+                )
+            }
+
+            let aliasVariants = aliases
                 .flatMap { Self.splitBilingualSegments($0) + [LRCParser.normalizeQuery($0), $0] }
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
-            var best = 0.0
-            for cand in candidateVariants {
+            var rawAliasBest = 0.0
+            for cand in aliasVariants {
                 for valid in validTitles {
-                    best = max(best, Self.similarityScore(cand, valid))
-                    if best >= 1.0 { return 1.0 }
+                    rawAliasBest = max(rawAliasBest, Self.similarityScore(cand, valid))
+                    if rawAliasBest >= 1.0 { break }
                 }
+                if rawAliasBest >= 1.0 { break }
             }
-            return best
+
+            // Discount alias-only matches so foreign-language covers (e.g. "Just a Little Step" with alias "もう少しだけ")
+            // never tie or beat the actual primary-title match, while still allowing cross-language matches when no primary match exists.
+            let origHasNonLatin = Self.containsCJKOrKanaOrHangul(originalTitle)
+            let candHasNonLatin = Self.containsCJKOrKanaOrHangul(title)
+            let aliasWeight = (origHasNonLatin && !candHasNonLatin) ? 0.68 : 0.78
+            let discountedAlias = rawAliasBest * aliasWeight
+
+            if discountedAlias > primaryBest {
+                return TitleMatchDetail(
+                    score: discountedAlias,
+                    isPrimaryMatch: false,
+                    matchesOriginalDirectly: false
+                )
+            }
+            return TitleMatchDetail(
+                score: primaryBest,
+                isPrimaryMatch: primaryBest > 0,
+                matchesOriginalDirectly: directOrigBest >= 0.85
+            )
+        }
+
+        func titleMatchScore(title: String, aliases: [String] = []) -> Double {
+            titleMatchDetail(title: title, aliases: aliases).score
+        }
+
+        func albumMatchScore(album: String?) -> Double {
+            let origClean = LRCParser.normalizeQuery(originalAlbum)
+            guard !origClean.isEmpty, let album, !album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return 0.0
+            }
+            let candClean = LRCParser.normalizeQuery(album)
+            return max(Self.similarityScore(candClean, origClean), Self.similarityScore(album, originalAlbum))
         }
 
         func artistMatchScore(artists: [String]) -> Double {
@@ -740,7 +822,7 @@ enum LyricsFetcher {
             queries = list
         }
 
-        var scoredSongs: [(song: NetEaseSearchResponse.Result.Song, score: Double)] = []
+        var scoredSongs: [(song: NetEaseSearchResponse.Result.Song, score: Double, isPrimaryMatch: Bool)] = []
         var seenIds = Set<Int>()
 
         for q in queries where !q.isEmpty {
@@ -753,26 +835,40 @@ enum LyricsFetcher {
                 guard ctx.isDurationAcceptable(durSeconds) else { continue }
 
                 let allAliases = (song.alias ?? []) + (song.transNames ?? [])
-                let tScore = ctx.titleMatchScore(title: song.name, aliases: allAliases)
+                let tDetail = ctx.titleMatchDetail(title: song.name, aliases: allAliases)
                 let aScore = ctx.artistMatchScore(artists: songArtists)
 
                 // Strict gate: MUST match BOTH title AND artist (prevents wrong songs by same artist!)
-                guard tScore >= 0.6 && aScore >= 0.55 else { continue }
+                guard tDetail.score >= 0.6 && aScore >= 0.55 else { continue }
 
+                let directBonus = tDetail.matchesOriginalDirectly ? 0.30 : 0.0
+                let albumBonus = ctx.albumMatchScore(album: song.album?.name) >= 0.8 ? 0.25 : 0.0
                 let durPenalty = ctx.durationDiff(from: durSeconds) / 10.0
-                let score = tScore * 2.5 + aScore * 1.8 - durPenalty
-                scoredSongs.append((song, score))
+                let score = tDetail.score * 2.5 + directBonus + aScore * 1.8 + albumBonus - durPenalty
+                scoredSongs.append((song, score, tDetail.isPrimaryMatch))
             }
-            if scoredSongs.contains(where: { $0.score >= 3.8 }) {
+            if scoredSongs.contains(where: { $0.isPrimaryMatch && $0.score >= 4.0 }) {
                 break
             }
         }
 
         let ranked = scoredSongs.sorted { $0.score > $1.score }
+        guard let topEntry = ranked.first else { return nil }
+
         var bestSyncedWithoutTrans: FetchedLyrics?
         var bestPlain: FetchedLyrics?
 
         for entry in ranked.prefix(4) {
+            // Never let a weaker alias-only or far-lower-scoring version (e.g. English cover) steal the match
+            // when a primary-title candidate already exists in the top tier.
+            if topEntry.isPrimaryMatch && !entry.isPrimaryMatch && bestSyncedWithoutTrans != nil {
+                continue
+            }
+            let sameTierAsTop = (topEntry.score - entry.score) <= 0.55 && (!topEntry.isPrimaryMatch || entry.isPrimaryMatch)
+            if bestSyncedWithoutTrans != nil && !sameTierAsTop {
+                break
+            }
+
             if let bundle = await fetchNetEaseLyricBundle(songId: entry.song.id) {
                 let parsed = LRCParser.parse(bundle.rawLRC)
                 guard !parsed.lines.isEmpty else { continue }

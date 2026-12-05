@@ -28,6 +28,8 @@ public sealed class MediaMonitor : IDisposable
     private double _lastSyncedPosition;
     private bool _hasValidSmtcTimeline;
     private double _fallbackOffsetSeconds;
+    private bool? _optimisticPlayState;
+    private DateTimeOffset _optimisticPlayUntil = DateTimeOffset.MinValue;
     private string _loadedArtworkKey = "";
     private CancellationTokenSource? _artworkCts;
     private bool _isRefreshing;
@@ -102,6 +104,67 @@ public sealed class MediaMonitor : IDisposable
                 // Some players ignore SMTC seek; local offset stays synced
             }
         }
+    }
+
+    public async Task TogglePlayPauseAsync()
+    {
+        var session = _activeSession;
+        if (session is null) return;
+
+        // Optimistic zero-latency UI update + freeze/resume local position immediately
+        bool nextPlaying = !CurrentTrack.IsPlaying;
+        _optimisticPlayState = nextPlaying;
+        _optimisticPlayUntil = DateTimeOffset.UtcNow.AddMilliseconds(900);
+        _lastSyncedPosition = InterpolatedPosition;
+        _lastSyncUtc = DateTimeOffset.UtcNow;
+        if (!_hasValidSmtcTimeline)
+        {
+            if (nextPlaying)
+            {
+                _fallbackOffsetSeconds = InterpolatedPosition;
+                _fallbackStopwatch.Restart();
+            }
+            else
+            {
+                _fallbackOffsetSeconds = InterpolatedPosition;
+                _fallbackStopwatch.Reset();
+            }
+        }
+        CurrentTrack = CurrentTrack with { IsPlaying = nextPlaying, Position = InterpolatedPosition };
+        TrackUpdated?.Invoke(CurrentTrack);
+
+        try
+        {
+            await session.TryTogglePlayPauseAsync();
+            await RefreshAsync();
+        }
+        catch { }
+    }
+
+    public async Task PreviousTrackAsync()
+    {
+        _optimisticPlayState = null;
+        var session = _activeSession;
+        if (session is null) return;
+        try
+        {
+            await session.TrySkipPreviousAsync();
+            await RefreshAsync();
+        }
+        catch { }
+    }
+
+    public async Task NextTrackAsync()
+    {
+        _optimisticPlayState = null;
+        var session = _activeSession;
+        if (session is null) return;
+        try
+        {
+            await session.TrySkipNextAsync();
+            await RefreshAsync();
+        }
+        catch { }
     }
 
     private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, object args)
@@ -193,6 +256,18 @@ public sealed class MediaMonitor : IDisposable
         Windows.Storage.Streams.IRandomAccessStreamReference? thumbnail,
         bool smtcHasTimeline)
     {
+        if (_optimisticPlayState.HasValue)
+        {
+            if (track.IsPlaying == _optimisticPlayState.Value || DateTimeOffset.UtcNow >= _optimisticPlayUntil)
+            {
+                _optimisticPlayState = null;
+            }
+            else if (track.TrackKey == CurrentTrack.TrackKey)
+            {
+                track = track with { IsPlaying = _optimisticPlayState.Value, Position = InterpolatedPosition };
+            }
+        }
+
         bool trackChanged = track.TrackKey != CurrentTrack.TrackKey || track.SourceAppId != CurrentTrack.SourceAppId;
         bool stateChanged = track.IsPlaying != CurrentTrack.IsPlaying || track.IsRunning != CurrentTrack.IsRunning;
 
@@ -202,10 +277,19 @@ public sealed class MediaMonitor : IDisposable
             TrackUpdated?.Invoke(track);
         }
 
-        // Dynamic polling interval to save CPU when paused/idle
+        // Dynamic polling interval & stop 10Hz interpolation timer when paused/idle to save CPU/battery
         _pollTimer.Interval = track.IsPlaying
-            ? TimeSpan.FromMilliseconds(900)
-            : (track.IsRunning ? TimeSpan.FromMilliseconds(2800) : TimeSpan.FromMilliseconds(4000));
+            ? TimeSpan.FromMilliseconds(1200)
+            : (track.IsRunning ? TimeSpan.FromMilliseconds(3000) : TimeSpan.FromMilliseconds(4500));
+
+        if (track.IsPlaying && !_interpTimer.IsEnabled)
+        {
+            _interpTimer.Start();
+        }
+        else if (!track.IsPlaying && _interpTimer.IsEnabled)
+        {
+            _interpTimer.Stop();
+        }
 
         _hasValidSmtcTimeline = smtcHasTimeline;
 

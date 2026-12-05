@@ -61,6 +61,7 @@ struct MenuBarView: View {
                 Spacer()
                 Button("-0.2s") { coordinator.adjustOffset(by: -0.2) }
                     .controlSize(.small)
+                    .help("歌词延后 0.2 秒")
                 Button(String(format: "%+.1fs", coordinator.timeOffset)) {
                     coordinator.resetOffset()
                 }
@@ -68,6 +69,7 @@ struct MenuBarView: View {
                 .help("点击重置为 0.0s（按歌曲自动记住）")
                 Button("+0.2s") { coordinator.adjustOffset(by: 0.2) }
                     .controlSize(.small)
+                    .help("歌词提前 0.2 秒")
             }
 
             if coordinator.hasManualOverride {
@@ -91,6 +93,7 @@ struct MenuBarView: View {
                 Button("设置 / 搜词…") {
                     onOpenSettings()
                 }
+                .keyboardShortcut(",", modifiers: .command)
 
                 Button("退出") {
                     NSApplication.shared.terminate(nil)
