@@ -441,6 +441,7 @@ final class OverlayUIState: ObservableObject {
     private var scrollResetTask: Task<Void, Never>?
     let scrollController = SmoothScrollController()
     var isHoveringProgressBar: Bool = false
+    var isHoveringBottomControls: Bool = false
 
     func notifyUserScrolled() {
         scrollController.stopAnimation()
@@ -533,6 +534,10 @@ final class DraggableResizablePanel: NSPanel {
         }
         if case .resize(let l, let r, let t, let b) = dragMode {
             onResizeEdgesChanged?(ActiveResizeEdges(left: l, right: r, top: t, bottom: b))
+            return
+        }
+        if shouldPassThroughMouseDown?() == true {
+            onResizeEdgesChanged?(.none)
             return
         }
         guard boundsContains(locationInWindow) else {
@@ -732,7 +737,7 @@ final class FloatingLyricsPanelController: NSObject, ObservableObject, NSWindowD
             uiState.notifyUserScrolled()
         }
         p.shouldPassThroughMouseDown = { [weak uiState] in
-            uiState?.isHoveringProgressBar == true
+            uiState?.isHoveringProgressBar == true || uiState?.isHoveringBottomControls == true
         }
         container.onMouseMoved = { [weak p] loc in
             p?.updateHoverEdges(at: loc)
@@ -953,16 +958,15 @@ struct FloatingLyricsOverlayView: View {
                     .help("隐藏悬浮窗（⌘⇧L 或菜单栏重新打开）")
                     .accessibilityLabel("隐藏悬浮窗")
                 }
-                .foregroundColor(.white.opacity(0.92))
-                .padding(.horizontal, 5)
+                .foregroundColor(.white.opacity(0.95))
+                .shadow(color: .black.opacity(0.22), radius: 1.5, y: 0.5)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 3)
-                .background(
-                    Capsule()
-                        .fill(reduceTransparency ? Color(red: 0.14, green: 0.15, blue: 0.19) : Color.black.opacity(0.36))
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.white.opacity(colorSchemeContrast == .increased ? 0.36 : 0.20), lineWidth: 0.75)
+                .modifier(
+                    LiquidGlassCapsuleModifier(
+                        reduceTransparency: reduceTransparency,
+                        increasedContrast: colorSchemeContrast == .increased
+                    )
                 )
                 .padding(.trailing, 12)
                 .padding(.top, 9)
@@ -974,6 +978,8 @@ struct FloatingLyricsOverlayView: View {
         .overlay(alignment: .bottomTrailing) {
             if !settings.clickThroughLocked {
                 BottomTrailingAccessoryView(
+                    coordinator: coordinator,
+                    settings: settings,
                     uiState: uiState,
                     resizeState: resizeState,
                     reduceMotion: reduceMotion,
@@ -1658,13 +1664,53 @@ private struct PlaybackProgressBarView: View {
 }
 
 private struct BottomTrailingAccessoryView: View {
+    @ObservedObject var coordinator: LyricsCoordinator
+    @ObservedObject var settings: AppSettings
     @ObservedObject var uiState: OverlayUIState
     @ObservedObject var resizeState: ResizeHighlightState
     let reduceMotion: Bool
     let reduceTransparency: Bool
     let increasedContrast: Bool
 
+    private var readingBadgeText: String {
+        switch settings.readingMode {
+        case .romaji: return "R"
+        case .kana, .none: return "あ"
+        case .both: return "あR"
+        }
+    }
+
+    private var readingHelpText: String {
+        switch settings.readingMode {
+        case .none: return "开启日语注音（点击切换罗马音）"
+        case .romaji: return "注音：罗马音（点击切换假名）"
+        case .kana: return "注音：假名（点击关闭）"
+        case .both: return "注音：假名 + 罗马音（点击关闭）"
+        }
+    }
+
+    private func cycleReadingMode() {
+        switch settings.readingMode {
+        case .none: settings.readingMode = .romaji
+        case .romaji: settings.readingMode = .kana
+        case .kana, .both: settings.readingMode = .none
+        }
+    }
+
+    @ViewBuilder
+    private var translateIcon: some View {
+        if #available(macOS 15.0, *) {
+            Image(systemName: "translate")
+                .font(.system(size: 11.5, weight: .semibold))
+        } else {
+            Text("译")
+                .font(.system(size: 11, weight: .bold))
+        }
+    }
+
     var body: some View {
+        let showQuickToggles = !coordinator.lines.isEmpty && uiState.panelSize.height >= 125
+
         if uiState.isUserScrolling {
             Button {
                 uiState.returnToCurrentLine()
@@ -1676,30 +1722,177 @@ private struct BottomTrailingAccessoryView: View {
                         .font(.system(size: 11, weight: .medium))
                 }
                 .foregroundColor(.white.opacity(0.95))
+                .shadow(color: .black.opacity(0.22), radius: 1.5, y: 0.5)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .frame(minHeight: 24)
-                .background(
-                    Capsule()
-                        .fill(reduceTransparency ? Color(red: 0.16, green: 0.17, blue: 0.22) : Color.black.opacity(0.38))
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.white.opacity(increasedContrast ? 0.42 : 0.26), lineWidth: 0.75)
+                .modifier(
+                    LiquidGlassCapsuleModifier(
+                        reduceTransparency: reduceTransparency,
+                        increasedContrast: increasedContrast
+                    )
                 )
                 .contentShape(Capsule())
             }
             .buttonStyle(HUDIconButtonStyle())
-            .padding(.trailing, 14)
-            .padding(.bottom, 12)
+            .onHover { uiState.isHoveringBottomControls = $0 }
+            .onDisappear { uiState.isHoveringBottomControls = false }
+            .padding(.trailing, 12)
+            .padding(.bottom, 9)
             .accessibilityLabel("回到当前播放歌词")
             .transition(reduceMotion ? .identity : .opacity)
+        } else if showQuickToggles {
+            let translationOn = settings.showTranslation
+            let readingOn = settings.readingMode != .none
+
+            HStack(spacing: 4) {
+                Button {
+                    settings.showTranslation.toggle()
+                } label: {
+                    translateIcon
+                        .foregroundColor(translationOn ? Color.black.opacity(0.84) : Color.white.opacity(0.84))
+                        .frame(width: 24, height: 24)
+                        .background(
+                            Circle()
+                                .fill(Color.white.opacity(translationOn ? 0.92 : 0.0))
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(HUDIconButtonStyle())
+                .help(translationOn ? "隐藏中文译文" : "显示中文译文")
+                .accessibilityLabel(translationOn ? "隐藏中文译文" : "显示中文译文")
+
+                if coordinator.isJapaneseTrack {
+                    Button {
+                        cycleReadingMode()
+                    } label: {
+                        Text(readingBadgeText)
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundColor(readingOn ? Color.black.opacity(0.84) : Color.white.opacity(0.84))
+                            .frame(width: 24, height: 24)
+                            .background(
+                                Circle()
+                                    .fill(Color.white.opacity(readingOn ? 0.92 : 0.0))
+                            )
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(HUDIconButtonStyle())
+                    .help(readingHelpText)
+                    .accessibilityLabel(readingHelpText)
+                }
+            }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 3)
+            .modifier(
+                LiquidGlassCapsuleModifier(
+                    reduceTransparency: reduceTransparency,
+                    increasedContrast: increasedContrast
+                )
+            )
+            .onHover { uiState.isHoveringBottomControls = $0 }
+            .onDisappear { uiState.isHoveringBottomControls = false }
+            .padding(.trailing, 12)
+            .padding(.bottom, 9)
+            .opacity(uiState.isHovering && !resizeState.activeResizeEdges.isAny ? 1.0 : 0.0)
+            .allowsHitTesting(uiState.isHovering && !resizeState.activeResizeEdges.isAny)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: uiState.isHovering)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: translationOn)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: settings.readingMode)
         } else if uiState.isHovering && !resizeState.activeResizeEdges.isAny {
             Image(systemName: "arrow.up.left.and.arrow.down.right")
                 .font(.system(size: 9))
                 .foregroundColor(.white.opacity(0.45))
                 .padding(10)
                 .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Native macOS 26+ Liquid Glass capsule with a handcrafted refractive glass fallback for macOS 13–25.
+private struct LiquidGlassCapsuleModifier: ViewModifier {
+    let reduceTransparency: Bool
+    let increasedContrast: Bool
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background(
+                    Capsule()
+                        .fill(Color(red: 0.14, green: 0.15, blue: 0.19))
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(increasedContrast ? 0.45 : 0.28), lineWidth: 0.9)
+                )
+        } else if #available(macOS 26.0, *) {
+            content
+                .background(
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.14),
+                                    Color.white.opacity(0.02),
+                                    Color.white.opacity(0.07)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                )
+                .glassEffect(.clear.interactive(), in: Capsule())
+                .overlay(
+                    // Restore Apple Music-style directional specular rim (non-activating NSPanels dim native glass rim)
+                    Capsule()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(increasedContrast ? 0.82 : 0.64),
+                                    Color.white.opacity(increasedContrast ? 0.26 : 0.14),
+                                    Color.white.opacity(increasedContrast ? 0.18 : 0.10),
+                                    Color.white.opacity(increasedContrast ? 0.64 : 0.46)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.9
+                        )
+                        .allowsHitTesting(false)
+                )
+                .shadow(color: .black.opacity(0.24), radius: 8, y: 2)
+        } else {
+            content
+                .background(
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.18),
+                                    Color.white.opacity(0.05),
+                                    Color.white.opacity(0.10)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(increasedContrast ? 0.78 : 0.58),
+                                    Color.white.opacity(increasedContrast ? 0.28 : 0.14),
+                                    Color.white.opacity(increasedContrast ? 0.56 : 0.38)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.85
+                        )
+                        .allowsHitTesting(false)
+                )
+                .shadow(color: .black.opacity(0.18), radius: 7, y: 2)
         }
     }
 }

@@ -450,6 +450,9 @@ public partial class FloatingLyricsWindow : Window
         ArtworkFrame.Width = artSize;
         ArtworkFrame.Height = artSize;
         ArtworkFrame.CornerRadius = new CornerRadius(corner);
+        ArtworkClipGeometry.Rect = new Rect(0, 0, artSize, artSize);
+        ArtworkClipGeometry.RadiusX = corner;
+        ArtworkClipGeometry.RadiusY = corner;
         ArtworkPlaceholderIcon.FontSize = Math.Max(18, artSize * 0.32);
 
         TrackMetaPanel.Visibility = showMeta ? Visibility.Visible : Visibility.Collapsed;
@@ -654,62 +657,175 @@ public partial class FloatingLyricsWindow : Window
 
     private void ApplyArtwork(BitmapImage? bmp)
     {
-        _ambientLuminance = bmp is not null ? EstimateArtworkLuminance(bmp) : 0.25;
+        BitmapSource? ambientBmp = null;
+        if (bmp is not null)
+        {
+            var prepared = PrepareAmbientArtwork(bmp);
+            ambientBmp = prepared.Ambient;
+            _ambientLuminance = prepared.Luminance;
+        }
+        else
+        {
+            _ambientLuminance = 0.25;
+        }
         ApplyVisualSettings();
 
         AlbumArtworkImage.Source = bmp;
-        AmbientArtworkImage.Source = bmp;
+        AmbientArtworkImage.Source = ambientBmp;
         ArtworkPlaceholderIcon.Visibility = bmp is null ? Visibility.Visible : Visibility.Collapsed;
 
+        double targetAmbientOpacity = SystemParameters.HighContrast ? 0.25 : 0.86;
         if (bmp is not null && SystemParameters.ClientAreaAnimation)
         {
             var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(380));
-            var ambientFade = new DoubleAnimation(0.0, 0.72, TimeSpan.FromMilliseconds(420));
+            var ambientFade = new DoubleAnimation(0.0, targetAmbientOpacity, TimeSpan.FromMilliseconds(420));
             AlbumArtworkImage.BeginAnimation(OpacityProperty, fadeIn);
             AmbientArtworkImage.BeginAnimation(OpacityProperty, ambientFade);
         }
         else
         {
             AlbumArtworkImage.Opacity = 1.0;
-            AmbientArtworkImage.Opacity = SystemParameters.HighContrast ? 0.25 : 0.72;
+            AmbientArtworkImage.Opacity = targetAmbientOpacity;
         }
     }
 
-    private static double EstimateArtworkLuminance(BitmapSource bmp)
+    /// <summary>
+    /// Pre-renders a lush, vibrancy-boosted 160x160 ambient backdrop with edge-clamped 3-pass Gaussian blur
+    /// ONCE per track (0% live GPU blur cost, zero WPF BlurEffect edge-seam artifacts).
+    /// </summary>
+    private static (BitmapSource? Ambient, double Luminance) PrepareAmbientArtwork(BitmapSource source)
     {
         try
         {
-            var converted = new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0);
+            const int size = 160;
+            double sx = (double)size / Math.Max(1, source.PixelWidth);
+            double sy = (double)size / Math.Max(1, source.PixelHeight);
+            var scaled = new TransformedBitmap(source, new ScaleTransform(sx, sy));
+            var converted = new FormatConvertedBitmap(scaled, PixelFormats.Bgra32, null, 0);
+
             int w = converted.PixelWidth;
             int h = converted.PixelHeight;
-            if (w <= 0 || h <= 0) return 0.25;
+            if (w <= 0 || h <= 0) return (null, 0.25);
 
             int stride = w * 4;
-            byte[] pixels = new byte[stride * h];
-            converted.CopyPixels(pixels, stride, 0);
+            byte[] src = new byte[stride * h];
+            converted.CopyPixels(src, stride, 0);
 
-            int stepX = Math.Max(1, w / 24);
-            int stepY = Math.Max(1, h / 24);
-            double sum = 0;
-            int count = 0;
-            for (int y = 0; y < h; y += stepY)
+            double lumSum = 0;
+            int totalPixels = w * h;
+            byte[] boosted = new byte[src.Length];
+
+            // Boost saturation (1.38x) & slight contrast (1.06x) matching macOS Apple Music vibrancy
+            for (int i = 0; i < src.Length; i += 4)
             {
-                int rowOffset = y * stride;
-                for (int x = 0; x < w; x += stepX)
-                {
-                    int idx = rowOffset + x * 4;
-                    double b = pixels[idx] / 255.0;
-                    double g = pixels[idx + 1] / 255.0;
-                    double r = pixels[idx + 2] / 255.0;
-                    sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                    count++;
-                }
+                double b = src[i] / 255.0;
+                double g = src[i + 1] / 255.0;
+                double r = src[i + 2] / 255.0;
+                double lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                lumSum += lum;
+
+                r = lum + (r - lum) * 1.38;
+                g = lum + (g - lum) * 1.38;
+                b = lum + (b - lum) * 1.38;
+
+                r = (r - 0.5) * 1.06 + 0.52;
+                g = (g - 0.5) * 1.06 + 0.52;
+                b = (b - 0.5) * 1.06 + 0.52;
+
+                boosted[i] = (byte)Math.Clamp((int)(b * 255.0), 0, 255);
+                boosted[i + 1] = (byte)Math.Clamp((int)(g * 255.0), 0, 255);
+                boosted[i + 2] = (byte)Math.Clamp((int)(r * 255.0), 0, 255);
+                boosted[i + 3] = 255;
             }
-            return count > 0 ? sum / count : 0.25;
+
+            double avgLum = totalPixels > 0 ? lumSum / totalPixels : 0.25;
+
+            // 3-pass separable edge-clamped box blur approximates a true smooth Gaussian with zero edge bleed
+            byte[] temp = new byte[boosted.Length];
+            int[] radii = { 18, 16, 14 };
+            foreach (int radius in radii)
+            {
+                BoxBlurHorizontal(boosted, temp, w, h, radius);
+                BoxBlurVertical(temp, boosted, w, h, radius);
+            }
+
+            var wb = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgra32, null);
+            wb.WritePixels(new Int32Rect(0, 0, w, h), boosted, stride, 0);
+            wb.Freeze();
+            return (wb, avgLum);
         }
         catch
         {
-            return 0.25;
+            return (null, 0.25);
+        }
+    }
+
+    private static void BoxBlurHorizontal(byte[] src, byte[] dst, int w, int h, int radius)
+    {
+        int window = radius * 2 + 1;
+        for (int y = 0; y < h; y++)
+        {
+            int row = y * w * 4;
+            int sumB = 0, sumG = 0, sumR = 0;
+            for (int k = -radius; k <= radius; k++)
+            {
+                int cx = Math.Clamp(k, 0, w - 1);
+                int p = row + cx * 4;
+                sumB += src[p];
+                sumG += src[p + 1];
+                sumR += src[p + 2];
+            }
+            for (int x = 0; x < w; x++)
+            {
+                int dp = row + x * 4;
+                dst[dp] = (byte)(sumB / window);
+                dst[dp + 1] = (byte)(sumG / window);
+                dst[dp + 2] = (byte)(sumR / window);
+                dst[dp + 3] = 255;
+
+                int outX = Math.Clamp(x - radius, 0, w - 1);
+                int inX = Math.Clamp(x + radius + 1, 0, w - 1);
+                int pOut = row + outX * 4;
+                int pIn = row + inX * 4;
+                sumB += src[pIn] - src[pOut];
+                sumG += src[pIn + 1] - src[pOut + 1];
+                sumR += src[pIn + 2] - src[pOut + 2];
+            }
+        }
+    }
+
+    private static void BoxBlurVertical(byte[] src, byte[] dst, int w, int h, int radius)
+    {
+        int window = radius * 2 + 1;
+        int stride = w * 4;
+        for (int x = 0; x < w; x++)
+        {
+            int col = x * 4;
+            int sumB = 0, sumG = 0, sumR = 0;
+            for (int k = -radius; k <= radius; k++)
+            {
+                int cy = Math.Clamp(k, 0, h - 1);
+                int p = cy * stride + col;
+                sumB += src[p];
+                sumG += src[p + 1];
+                sumR += src[p + 2];
+            }
+            for (int y = 0; y < h; y++)
+            {
+                int dp = y * stride + col;
+                dst[dp] = (byte)(sumB / window);
+                dst[dp + 1] = (byte)(sumG / window);
+                dst[dp + 2] = (byte)(sumR / window);
+                dst[dp + 3] = 255;
+
+                int outY = Math.Clamp(y - radius, 0, h - 1);
+                int inY = Math.Clamp(y + radius + 1, 0, h - 1);
+                int pOut = outY * stride + col;
+                int pIn = inY * stride + col;
+                sumB += src[pIn] - src[pOut];
+                sumG += src[pIn + 1] - src[pOut + 1];
+                sumR += src[pIn + 2] - src[pOut + 2];
+            }
         }
     }
 
@@ -802,7 +918,7 @@ public partial class FloatingLyricsWindow : Window
 
         int activeIdx = Math.Clamp(_coordinator.ActiveLineIndex, 0, lines.Count - 1);
         BackToCurrentButton.Visibility = _isUserScrolling ? Visibility.Visible : Visibility.Collapsed;
-        if (_isUserScrolling) ResizeHintText.Visibility = Visibility.Collapsed;
+        UpdateBottomLyricsControls();
 
         // Only rebuild WPF visual tree when lyrics content or layout settings change;
         // on lyric line transitions, update existing rows in-place for high-FPS smoothness.
@@ -914,9 +1030,9 @@ public partial class FloatingLyricsWindow : Window
             double rawBlur = (isCurrent || _isUserScrolling || !nearViewport)
                 ? 0.0
                 : (i < activeIdx
-                    ? (dist == 1 ? 4.2 : Math.Min(6.5, 4.2 + (dist - 1) * 1.4))
-                    : Math.Min(5.8, 2.4 + (dist - 1) * 1.3));
-            double effectiveBlur = (_isHovering && !_isUserScrolling) ? rawBlur * 0.25 : rawBlur;
+                    ? (dist == 1 ? 3.2 : Math.Min(4.8, 3.2 + (dist - 1) * 1.0))
+                    : Math.Min(4.4, 1.8 + (dist - 1) * 1.1));
+            double effectiveBlur = (_isHovering && !_isUserScrolling) ? rawBlur * 0.22 : rawBlur;
 
             if (nearViewport)
             {
@@ -947,7 +1063,9 @@ public partial class FloatingLyricsWindow : Window
                 {
                     if (Math.Abs(existingBlur.Radius - effectiveBlur) > 0.15)
                     {
-                        existingBlur.Radius = effectiveBlur;
+                        existingBlur.BeginAnimation(
+                            BlurEffect.RadiusProperty,
+                            new DoubleAnimation(effectiveBlur, animDur) { EasingFunction = ease });
                     }
                 }
                 else
@@ -956,7 +1074,7 @@ public partial class FloatingLyricsWindow : Window
                     {
                         Radius = effectiveBlur,
                         KernelType = KernelType.Gaussian,
-                        RenderingBias = RenderingBias.Performance
+                        RenderingBias = RenderingBias.Quality
                     };
                 }
             }
@@ -1189,7 +1307,7 @@ public partial class FloatingLyricsWindow : Window
         if (_settings.ClickThroughLocked) return;
         _isHovering = true;
         HoverToolbarPill.Visibility = Visibility.Visible;
-        ResizeHintText.Visibility = _isUserScrolling ? Visibility.Collapsed : Visibility.Visible;
+        UpdateBottomLyricsControls();
         PlaybackControlsBar.Opacity = 0.96;
         RenderLyrics();
     }
@@ -1198,9 +1316,63 @@ public partial class FloatingLyricsWindow : Window
     {
         _isHovering = false;
         HoverToolbarPill.Visibility = Visibility.Collapsed;
-        ResizeHintText.Visibility = Visibility.Collapsed;
+        UpdateBottomLyricsControls();
         PlaybackControlsBar.Opacity = 0.80;
         RenderLyrics();
+    }
+
+    private void UpdateBottomLyricsControls()
+    {
+        double h = ActualHeight > 0 ? ActualHeight : Height;
+        bool canShowQuickToggles = !_settings.ClickThroughLocked
+            && _isHovering
+            && !_isUserScrolling
+            && _coordinator.Lines.Count > 0
+            && h >= 125;
+
+        BottomLyricsControlsPill.Visibility = canShowQuickToggles ? Visibility.Visible : Visibility.Collapsed;
+        ResizeHintText.Visibility = (!_settings.ClickThroughLocked && _isHovering && !_isUserScrolling && !canShowQuickToggles)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        bool transOn = _settings.ShowTranslation;
+        ToggleTranslationButton.Background = transOn
+            ? new SolidColorBrush(Color.FromArgb(235, 255, 255, 255))
+            : Brushes.Transparent;
+        ToggleTranslationButton.Foreground = transOn
+            ? new SolidColorBrush(Color.FromArgb(215, 0, 0, 0))
+            : new SolidColorBrush(Color.FromArgb(215, 255, 255, 255));
+        ToggleTranslationButton.ToolTip = transOn ? "隐藏中文译文" : "显示中文译文";
+
+        bool isJapanese = _coordinator.SongLanguage == SongLanguage.Japanese;
+        CycleReadingModeButton.Visibility = isJapanese ? Visibility.Visible : Visibility.Collapsed;
+        if (isJapanese)
+        {
+            bool romajiOn = _settings.ReadingMode == ReadingMode.Romaji || _settings.ReadingMode == ReadingMode.Both;
+            CycleReadingModeButton.Content = "R";
+            CycleReadingModeButton.Background = romajiOn
+                ? new SolidColorBrush(Color.FromArgb(235, 255, 255, 255))
+                : Brushes.Transparent;
+            CycleReadingModeButton.Foreground = romajiOn
+                ? new SolidColorBrush(Color.FromArgb(215, 0, 0, 0))
+                : new SolidColorBrush(Color.FromArgb(215, 255, 255, 255));
+            CycleReadingModeButton.ToolTip = romajiOn ? "隐藏罗马音" : "显示罗马音";
+        }
+    }
+
+    private void ToggleTranslationButton_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        _settings.ShowTranslation = !_settings.ShowTranslation;
+        UpdateBottomLyricsControls();
+    }
+
+    private void CycleReadingModeButton_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        bool romajiOn = _settings.ReadingMode == ReadingMode.Romaji || _settings.ReadingMode == ReadingMode.Both;
+        _settings.ReadingMode = romajiOn ? ReadingMode.None : ReadingMode.Romaji;
+        UpdateBottomLyricsControls();
     }
 
     private void CardRoot_PreviewMouseWheel(object sender, MouseWheelEventArgs e)

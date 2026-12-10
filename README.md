@@ -10,12 +10,12 @@
 前往 [Releases](../../releases) 下载最新版本压缩包：
 
 ### macOS
-1. 下载 `AppleMusicLyricsTranslator-macOS-v1.2.2.zip` 解压，将 `AppleMusicLyricsTranslator.app` 拖入「应用程序」并打开。
+1. 下载 `AppleMusicLyricsTranslator-macOS-v1.2.3.zip` 解压，将 `AppleMusicLyricsTranslator.app` 拖入「应用程序」并打开。
 2. 如遇未公证提示，右键应用选择「打开」，或在 `系统设置 → 隐私与安全性` 中允许运行。
 3. 首次读取播放信息时，同意系统弹出的自动化权限请求即可。
 
 ### Windows
-1. 下载 `AppleMusicLyricsTranslator-Windows-x64-v1.2.2.zip` 解压，直接运行独立单文件 `AppleMusicLyricsTranslator.exe`，无需安装 .NET 运行时。
+1. 下载 `AppleMusicLyricsTranslator-Windows-x64-v1.2.3.zip` 解压，直接运行独立单文件 `AppleMusicLyricsTranslator.exe`，无需安装 .NET 运行时。
 2. 右键右下角托盘图标打开设置，按需配置翻译模型 API。
 
 ## 核心特性

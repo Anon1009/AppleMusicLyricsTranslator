@@ -255,6 +255,9 @@ final class LyricsCoordinator: ObservableObject {
         activeLoadTask?.cancel()
         let targetKey = track.trackKey
         let detectedLanguage = LRCParser.detectLanguage(lines: fetched.lines)
+        let preparedLines = detectedLanguage == .japanese
+            ? LRCParser.fillMissingJapaneseReadings(in: fetched.lines)
+            : fetched.lines
 
         self.currentRawLyrics = fetched.rawText
         self.currentTranslatedRawLyrics = fetched.translatedRawText
@@ -262,7 +265,7 @@ final class LyricsCoordinator: ObservableObject {
         self.currentSource = fetched.source
         self.isSynced = fetched.isSynced
         self.songLanguage = detectedLanguage
-        self.lines = fetched.lines
+        self.lines = preparedLines
         self.updateActiveLine(position: musicMonitor.interpolatedPosition)
 
         // Use NetEase built-in Chinese translation immediately (0 latency, 0 token) if enabled
@@ -305,7 +308,9 @@ final class LyricsCoordinator: ObservableObject {
                let cached = await LyricsCache.shared.load(trackKey: targetKey, rawHash: rawHash),
                cached.lines.count == fetched.lines.count {
                 if !Task.isCancelled && self.loadedTrackKey == targetKey {
-                    self.lines = cached.lines
+                    self.lines = detectedLanguage == .japanese
+                        ? LRCParser.fillMissingJapaneseReadings(in: cached.lines)
+                        : cached.lines
                     self.status = .ready(
                         source: fetched.source,
                         isSynced: fetched.isSynced,
@@ -322,7 +327,7 @@ final class LyricsCoordinator: ObservableObject {
 
             do {
                 let translated = try await LyricsTranslator.translateLines(
-                    fetched.lines,
+                    preparedLines,
                     trackTitle: track.name,
                     artist: track.artist,
                     language: detectedLanguage,

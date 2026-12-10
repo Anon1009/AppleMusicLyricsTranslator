@@ -23,6 +23,10 @@ final class MusicMonitor: ObservableObject {
     private var distributedObservers: [NSObjectProtocol] = []
     private var lastSyncDate: Date = Date()
     private var lastSyncedPosition: TimeInterval = 0
+    private var lastPolledPosition: TimeInterval = -1
+    private var lastPolledTrackKey: String = ""
+    private var lastPolledDate: Date = .distantPast
+    private var wasPolledPositionStale: Bool = false
     private var optimisticPlayState: Bool?
     private var optimisticPlayStateUntil: Date = .distantPast
     private var isQueryInFlight = false
@@ -245,6 +249,8 @@ final class MusicMonitor: ObservableObject {
         let clamped = max(0, currentTrack.duration > 0 ? min(position, currentTrack.duration) : position)
         lastSyncedPosition = clamped
         lastSyncDate = Date()
+        lastPolledPosition = -1
+        wasPolledPositionStale = false
         updateInterpolatedPosition(clamped)
 
         let targetAppName: String
@@ -389,11 +395,39 @@ final class MusicMonitor: ObservableObject {
                 setInterpolationTimerActive(false)
             }
 
-            let drift = abs(track.position - interpolatedPosition)
-            if trackChanged || !track.isPlaying || drift > 0.35 {
-                lastSyncedPosition = track.position
+            let isSameTrack = !trackChanged && lastPolledTrackKey == track.trackKey && lastPolledPosition >= 0
+            let polledUnchanged = isSameTrack && abs(track.position - lastPolledPosition) < 0.005
+            let elapsedSinceLastPoll = now.timeIntervalSince(lastPolledDate)
+            let isStaleWhilePlaying = track.isPlaying && !stateChanged && polledUnchanged && elapsedSinceLastPoll >= 0.8
+            let isStaleOnPause = !track.isPlaying && stateChanged && polledUnchanged && wasPolledPositionStale
+
+            if trackChanged {
+                wasPolledPositionStale = false
+            } else if isStaleWhilePlaying {
+                wasPolledPositionStale = true
+            } else if !polledUnchanged {
+                wasPolledPositionStale = false
+            }
+
+            lastPolledPosition = track.position
+            lastPolledTrackKey = track.trackKey
+            lastPolledDate = now
+
+            if isStaleWhilePlaying {
+                // Apple Music's AppleScript `player position` occasionally freezes on HLS/Lossless streams.
+                // Keep our local clock advancing instead of rewinding to the stale position every 1.5s.
+                tickInterpolation()
+            } else if isStaleOnPause {
+                // Keep the frozen accurate interpolated position on pause rather than snapping back to stale AppleScript time.
+                lastSyncedPosition = interpolatedPosition
                 lastSyncDate = now
-                updateInterpolatedPosition(track.position)
+            } else {
+                let drift = abs(track.position - interpolatedPosition)
+                if trackChanged || !track.isPlaying || drift > 0.35 {
+                    lastSyncedPosition = track.position
+                    lastSyncDate = now
+                    updateInterpolatedPosition(track.position)
+                }
             }
 
             if trackChanged || (loadedArtworkTrackKey != track.trackKey && !track.isEmpty) {

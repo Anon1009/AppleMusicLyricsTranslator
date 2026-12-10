@@ -96,15 +96,13 @@
 
             <Image x:Name="AmbientArtworkImage"
                    Stretch="UniformToFill"
-                   Opacity="0.72"
+                   Opacity="0.86"
+                   RenderOptions.BitmapScalingMode="HighQuality"
                    RenderTransformOrigin="0.5,0.5"
                    IsHitTestVisible="False">
                 <Image.RenderTransform>
-                    <ScaleTransform ScaleX="1.25" ScaleY="1.25" />
+                    <ScaleTransform ScaleX="1.18" ScaleY="1.18" />
                 </Image.RenderTransform>
-                <Image.Effect>
-                    <BlurEffect Radius="48" />
-                </Image.Effect>
             </Image>
 
             <Rectangle IsHitTestVisible="False">
@@ -144,7 +142,13 @@
                         <Border.Effect>
                             <DropShadowEffect Color="Black" BlurRadius="10" ShadowDepth="3" Opacity="0.32" />
                         </Border.Effect>
-                        <Grid>
+                        <Grid x:Name="ArtworkClipHost">
+                            <Grid.Clip>
+                                <RectangleGeometry x:Name="ArtworkClipGeometry"
+                                                   Rect="0,0,84,84"
+                                                   RadiusX="10"
+                                                   RadiusY="10" />
+                            </Grid.Clip>
                             <TextBlock x:Name="ArtworkPlaceholderIcon"
                                        Text="♪"
                                        FontSize="28"
@@ -266,18 +270,33 @@
                 </Grid>
             </Grid>
 
-            <!-- Top-Right Hover-Only Frosted Utility Pill (Lock / Settings / Hide; Quit stays in Tray & ContextMenu) -->
+            <!-- Top-Right Hover-Only Liquid Glass Utility Pill (Lock / Settings / Hide; Quit stays in Tray & ContextMenu) -->
             <Border x:Name="HoverToolbarPill"
                     HorizontalAlignment="Right"
                     VerticalAlignment="Top"
                     Margin="0,9,12,0"
-                    Padding="5,3"
-                    CornerRadius="14"
-                    Background="#5C000000"
-                    BorderBrush="#33FFFFFF"
-                    BorderThickness="0.8"
+                    Padding="6,3"
+                    CornerRadius="15"
+                    BorderThickness="0.9"
                     Visibility="Collapsed"
                     Panel.ZIndex="10">
+                <Border.Background>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                        <GradientStop Color="#2BFFFFFF" Offset="0" />
+                        <GradientStop Color="#0DFFFFFF" Offset="0.5" />
+                        <GradientStop Color="#1AFFFFFF" Offset="1" />
+                    </LinearGradientBrush>
+                </Border.Background>
+                <Border.BorderBrush>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                        <GradientStop Color="#96FFFFFF" Offset="0" />
+                        <GradientStop Color="#26FFFFFF" Offset="0.5" />
+                        <GradientStop Color="#66FFFFFF" Offset="1" />
+                    </LinearGradientBrush>
+                </Border.BorderBrush>
+                <Border.Effect>
+                    <DropShadowEffect Color="Black" BlurRadius="12" ShadowDepth="2" Opacity="0.28" />
+                </Border.Effect>
                 <StackPanel Orientation="Horizontal">
                     <Button Content="🔓"
                             Width="24"
@@ -300,6 +319,86 @@
                             Style="{StaticResource ToolbarIconButton}"
                             ToolTip="隐藏悬浮窗（Ctrl+Shift+L 或托盘重新打开）"
                             Click="HideButton_Click" />
+                </StackPanel>
+            </Border>
+
+            <!-- Bottom-Right Hover-Only Liquid Glass Translation & Reading Mode Pill -->
+            <Border x:Name="BottomLyricsControlsPill"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Bottom"
+                    Margin="0,0,12,9"
+                    Padding="5,3"
+                    CornerRadius="15"
+                    BorderThickness="0.9"
+                    Visibility="Collapsed"
+                    Panel.ZIndex="10">
+                <Border.Background>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                        <GradientStop Color="#2BFFFFFF" Offset="0" />
+                        <GradientStop Color="#0DFFFFFF" Offset="0.5" />
+                        <GradientStop Color="#1AFFFFFF" Offset="1" />
+                    </LinearGradientBrush>
+                </Border.Background>
+                <Border.BorderBrush>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                        <GradientStop Color="#96FFFFFF" Offset="0" />
+                        <GradientStop Color="#26FFFFFF" Offset="0.5" />
+                        <GradientStop Color="#66FFFFFF" Offset="1" />
+                    </LinearGradientBrush>
+                </Border.BorderBrush>
+                <Border.Effect>
+                    <DropShadowEffect Color="Black" BlurRadius="12" ShadowDepth="2" Opacity="0.28" />
+                </Border.Effect>
+                <StackPanel Orientation="Horizontal">
+                    <Button x:Name="ToggleTranslationButton"
+                            Content="译"
+                            Width="24"
+                            Height="24"
+                            FontSize="11"
+                            FontWeight="Bold"
+                            Cursor="Hand"
+                            ToolTip="隐藏中文译文"
+                            Click="ToggleTranslationButton_Click">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="CircleBg"
+                                        Background="{TemplateBinding Background}"
+                                        CornerRadius="12">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsPressed" Value="True">
+                                        <Setter Property="Opacity" Value="0.80" />
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                    <Button x:Name="CycleReadingModeButton"
+                            Content="R"
+                            Width="24"
+                            Height="24"
+                            Margin="4,0,0,0"
+                            FontSize="11"
+                            FontWeight="Bold"
+                            Cursor="Hand"
+                            ToolTip="显示罗马音"
+                            Click="CycleReadingModeButton_Click">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="CircleBg"
+                                        Background="{TemplateBinding Background}"
+                                        CornerRadius="12">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsPressed" Value="True">
+                                        <Setter Property="Opacity" Value="0.80" />
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
                 </StackPanel>
             </Border>
 

@@ -274,6 +274,109 @@ enum LRCParser {
         detectLanguage(lines: lines) == .japanese
     }
 
+    /// Locally transcribes missing Japanese kana (and romaji fallback) via macOS built-in CFStringTokenizer.
+    /// Zero network, zero tokens, <1ms per track; preserves existing kana/katakana/English/punctuation.
+    static func fillMissingJapaneseReadings(in lines: [LyricLine]) -> [LyricLine] {
+        guard !lines.isEmpty else { return lines }
+        let locale = Locale(identifier: "ja_JP") as CFLocale
+        var output = lines
+
+        for idx in output.indices {
+            let text = output[idx].original
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isCreditLine(text) else {
+                continue
+            }
+            let needKana = (output[idx].kana?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let needRomaji = (output[idx].romaji?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            guard needKana || needRomaji else { continue }
+
+            let cfStr = text as CFString
+            let totalLen = CFStringGetLength(cfStr)
+            let fullRange = CFRange(location: 0, length: totalLen)
+            guard let tokenizer = CFStringTokenizerCreate(
+                kCFAllocatorDefault,
+                cfStr,
+                fullRange,
+                kCFStringTokenizerUnitWord,
+                locale
+            ) else { continue }
+
+            var kanaOut = ""
+            var romajiTokens: [String] = []
+            var lastEnd = 0
+
+            while CFStringTokenizerAdvanceToNextToken(tokenizer) != [] {
+                let r = CFStringTokenizerGetCurrentTokenRange(tokenizer)
+                if r.location > lastEnd {
+                    if let gap = CFStringCreateWithSubstring(
+                        kCFAllocatorDefault,
+                        cfStr,
+                        CFRange(location: lastEnd, length: r.location - lastEnd)
+                    ) as String? {
+                        kanaOut += gap
+                    }
+                }
+                let token = (CFStringCreateWithSubstring(kCFAllocatorDefault, cfStr, r) as String?) ?? ""
+                let hasKanji = token.unicodeScalars.contains {
+                    (0x4E00...0x9FFF).contains($0.value) || (0x3400...0x4DBF).contains($0.value)
+                }
+                let hasKana = token.unicodeScalars.contains {
+                    (0x3040...0x30FF).contains($0.value)
+                }
+                let latin = (hasKanji || hasKana)
+                    ? (CFStringTokenizerCopyCurrentTokenAttribute(
+                        tokenizer,
+                        kCFStringTokenizerAttributeLatinTranscription
+                    ) as? String)
+                    : nil
+
+                if needKana {
+                    if hasKanji, let latin, let hira = latin.applyingTransform(.latinToHiragana, reverse: false) {
+                        kanaOut += hira
+                    } else {
+                        kanaOut += token
+                    }
+                }
+                if needRomaji {
+                    if let latin, !latin.isEmpty {
+                        romajiTokens.append(latin)
+                    } else {
+                        let trimmedTok = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedTok.isEmpty {
+                            romajiTokens.append(trimmedTok)
+                        }
+                    }
+                }
+                lastEnd = r.location + r.length
+            }
+
+            if needKana && lastEnd < totalLen {
+                if let tail = CFStringCreateWithSubstring(
+                    kCFAllocatorDefault,
+                    cfStr,
+                    CFRange(location: lastEnd, length: totalLen - lastEnd)
+                ) as String? {
+                    kanaOut += tail
+                }
+            }
+
+            if needKana {
+                let cleanedKana = kanaOut.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanedKana.isEmpty {
+                    output[idx].kana = cleanedKana
+                }
+            }
+            if needRomaji {
+                let cleanedRomaji = romajiTokens.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanedRomaji.isEmpty {
+                    output[idx].romaji = cleanedRomaji
+                }
+            }
+        }
+
+        return output
+    }
+
     static func normalizeQuery(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let patterns = [
