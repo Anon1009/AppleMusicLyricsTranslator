@@ -2,7 +2,7 @@
 
 轻量桌面悬浮歌词与多语种翻译工具，提供 macOS 原生 Swift 版与 Windows 原生 WPF 单文件版。
 
-- **macOS 13.0+**：支持 Apple Music、Spotify、QQ 音乐
+- **macOS 13.0+**：支持 Apple Music、Spotify、QQ 音乐（macOS 配合 Apple Music 食用最佳哦）
 - **Windows 10/11 x64**：默认支持 Apple Music、Spotify、网易云音乐、QQ 音乐，可在设置中开启全部系统媒体播放器
 
 ## 下载与使用
