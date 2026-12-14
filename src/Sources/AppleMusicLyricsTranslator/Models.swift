@@ -5,6 +5,7 @@ enum MediaPlayerSource: String, Equatable {
     case none = ""
     case appleMusic = "Apple Music"
     case spotify = "Spotify"
+    case qqMusic = "QQ 音乐"
 }
 
 struct TrackInfo: Equatable {
@@ -70,6 +71,7 @@ enum LyricsSource: String, Codable {
     case embedded = "Apple Music 内嵌"
     case lrclib = "LRCLIB"
     case netease = "网易云音乐"
+    case qqMusic = "QQ 音乐"
     case manual = "手动导入"
 }
 
@@ -228,6 +230,7 @@ enum TranslationLanguageScope: String, CaseIterable, Identifiable, Codable {
 
 enum PreferredLyricsSource: String, CaseIterable, Identifiable, Codable {
     case neteaseFirst = "网易云音乐优先（中日韩推荐）"
+    case qqMusicFirst = "QQ 音乐优先（华语/日韩曲库）"
     case lrclibFirst = "LRCLIB 优先（欧美推荐）"
 
     var id: String { rawValue }

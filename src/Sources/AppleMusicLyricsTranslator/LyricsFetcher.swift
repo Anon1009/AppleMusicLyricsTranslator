@@ -357,9 +357,12 @@ enum LyricsFetcher {
 
         switch preferredSource {
         case .neteaseFirst:
-            // 2a. Fast direct NetEase attempt with strict title + artist + duration verification
+            // 2a. Fast direct NetEase -> QQ Music attempt with strict title + artist + duration verification
             if let netease = await fetchFromNetEase(ctx: ctx) {
                 return netease
+            }
+            if let qq = await fetchFromQQMusic(ctx: ctx) {
+                return qq
             }
 
             // 2b. Cross-region iTunes resolution (e.g. "The Old Man and the Sea" -> "老人と海 | ヨルシカ")
@@ -370,10 +373,13 @@ enum LyricsFetcher {
                 if let netease = await fetchFromNetEase(ctx: ctx, prioritizedQueries: itunesAliases.queries) {
                     return netease
                 }
+                if let qq = await fetchFromQQMusic(ctx: ctx, prioritizedQueries: itunesAliases.queries) {
+                    return qq
+                }
             }
 
             // 2c. Query LRCLIB; if LRCLIB returns a bilingual title (e.g. "老人と海 - The Old Man and the Sea"),
-            // try NetEase once more with the native segment to get built-in tlyric, else return verified LRCLIB
+            // try NetEase/QQ once more with the native segment to get built-in translation, else return verified LRCLIB
             let lrcCandidate = await fetchBestLRCLIBMatch(ctx: ctx)
             if let lrcCandidate {
                 let nativeHints = TrackMatchContext.splitBilingualSegments(lrcCandidate.trackName)
@@ -385,6 +391,9 @@ enum LyricsFetcher {
                     let queries = nativeHints.map { "\($0) \(hintArtist)".trimmingCharacters(in: .whitespaces) }
                     if let netease = await fetchFromNetEase(ctx: ctx, prioritizedQueries: queries) {
                         return netease
+                    }
+                    if let qq = await fetchFromQQMusic(ctx: ctx, prioritizedQueries: queries) {
+                        return qq
                     }
                 }
             }
@@ -406,10 +415,77 @@ enum LyricsFetcher {
                     if let netease = await fetchFromNetEase(ctx: ctx, prioritizedQueries: llmQueries) {
                         return netease
                     }
+                    if let qq = await fetchFromQQMusic(ctx: ctx, prioritizedQueries: llmQueries) {
+                        return qq
+                    }
                 }
             }
 
             // 2e. Fallback to verified LRCLIB match
+            if let lrcCandidate {
+                return lrcCandidate.fetched
+            }
+
+        case .qqMusicFirst:
+            if let qq = await fetchFromQQMusic(ctx: ctx) {
+                return qq
+            }
+            if let netease = await fetchFromNetEase(ctx: ctx) {
+                return netease
+            }
+
+            let itunesAliases = await resolveAliasesViaITunes(ctx: ctx)
+            if !itunesAliases.titles.isEmpty || !itunesAliases.artists.isEmpty {
+                ctx.addTitles(itunesAliases.titles)
+                ctx.addArtists(itunesAliases.artists)
+                if let qq = await fetchFromQQMusic(ctx: ctx, prioritizedQueries: itunesAliases.queries) {
+                    return qq
+                }
+                if let netease = await fetchFromNetEase(ctx: ctx, prioritizedQueries: itunesAliases.queries) {
+                    return netease
+                }
+            }
+
+            let lrcCandidate = await fetchBestLRCLIBMatch(ctx: ctx)
+            if let lrcCandidate {
+                let nativeHints = TrackMatchContext.splitBilingualSegments(lrcCandidate.trackName)
+                    .filter { TrackMatchContext.containsCJKOrKanaOrHangul($0) }
+                if !nativeHints.isEmpty {
+                    ctx.addTitles(nativeHints)
+                    let hintArtist = ctx.validArtists.first(where: { TrackMatchContext.containsCJKOrKanaOrHangul($0) })
+                        ?? LRCParser.normalizeQuery(ctx.originalArtist)
+                    let queries = nativeHints.map { "\($0) \(hintArtist)".trimmingCharacters(in: .whitespaces) }
+                    if let qq = await fetchFromQQMusic(ctx: ctx, prioritizedQueries: queries) {
+                        return qq
+                    }
+                    if let netease = await fetchFromNetEase(ctx: ctx, prioritizedQueries: queries) {
+                        return netease
+                    }
+                }
+            }
+
+            if let config = providerConfig {
+                let llmAliases = await LyricsTranslator.resolveNativeAliases(
+                    trackTitle: LRCParser.normalizeQuery(ctx.originalTitle),
+                    artist: LRCParser.normalizeQuery(ctx.originalArtist),
+                    config: config
+                )
+                if !llmAliases.titles.isEmpty || !llmAliases.artists.isEmpty {
+                    ctx.addTitles(llmAliases.titles)
+                    ctx.addArtists(llmAliases.artists)
+                    let targetArtist = llmAliases.artists.first
+                        ?? ctx.validArtists.first(where: { TrackMatchContext.containsCJKOrKanaOrHangul($0) })
+                        ?? LRCParser.normalizeQuery(ctx.originalArtist)
+                    let llmQueries = llmAliases.titles.prefix(2).map { "\($0) \(targetArtist)".trimmingCharacters(in: .whitespaces) }
+                    if let qq = await fetchFromQQMusic(ctx: ctx, prioritizedQueries: llmQueries) {
+                        return qq
+                    }
+                    if let netease = await fetchFromNetEase(ctx: ctx, prioritizedQueries: llmQueries) {
+                        return netease
+                    }
+                }
+            }
+
             if let lrcCandidate {
                 return lrcCandidate.fetched
             }
@@ -421,6 +497,9 @@ enum LyricsFetcher {
             if let netease = await fetchFromNetEase(ctx: ctx) {
                 return netease
             }
+            if let qq = await fetchFromQQMusic(ctx: ctx) {
+                return qq
+            }
             let itunesAliases = await resolveAliasesViaITunes(ctx: ctx)
             if !itunesAliases.titles.isEmpty || !itunesAliases.artists.isEmpty {
                 ctx.addTitles(itunesAliases.titles)
@@ -430,6 +509,9 @@ enum LyricsFetcher {
                 }
                 if let netease = await fetchFromNetEase(ctx: ctx, prioritizedQueries: itunesAliases.queries) {
                     return netease
+                }
+                if let qq = await fetchFromQQMusic(ctx: ctx, prioritizedQueries: itunesAliases.queries) {
+                    return qq
                 }
             }
             if let config = providerConfig {
@@ -445,6 +527,9 @@ enum LyricsFetcher {
                     let llmQueries = llmAliases.titles.prefix(2).map { "\($0) \(targetArtist)".trimmingCharacters(in: .whitespaces) }
                     if let netease = await fetchFromNetEase(ctx: ctx, prioritizedQueries: llmQueries) {
                         return netease
+                    }
+                    if let qq = await fetchFromQQMusic(ctx: ctx, prioritizedQueries: llmQueries) {
+                        return qq
                     }
                     if let lrc = await fetchBestLRCLIBMatch(ctx: ctx) {
                         return lrc.fetched
@@ -475,10 +560,12 @@ enum LyricsFetcher {
     static func searchCandidates(query: String) async -> [LyricSearchCandidate] {
         var results: [LyricSearchCandidate] = []
         async let neteaseResults = searchNetEaseCandidates(query: query)
+        async let qqResults = searchQQMusicCandidates(query: query)
         async let lrcResults = searchLRCLIB(trackName: query, artistName: nil, genericQuery: query)
 
-        let (ne, lrc) = await (neteaseResults, lrcResults)
+        let (ne, qq, lrc) = await (neteaseResults, qqResults, lrcResults)
         results.append(contentsOf: ne)
+        results.append(contentsOf: qq)
         for item in lrc {
             let raw = item.syncedLyrics ?? item.plainLyrics ?? ""
             guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
@@ -968,6 +1055,225 @@ enum LyricsFetcher {
             translatedLRC: (trans?.isEmpty == false) ? trans : nil,
             romajiLRC: (roma?.isEmpty == false) ? roma : nil
         )
+    }
+
+    // MARK: - QQ Music Lyrics Source
+
+    private struct QQMusicSearchResponse: Decodable {
+        struct DataBlock: Decodable {
+            struct SongBlock: Decodable {
+                struct Singer: Decodable {
+                    let name: String
+                }
+                struct Song: Decodable {
+                    let songmid: String
+                    let songname: String
+                    let singer: [Singer]?
+                    let albumname: String?
+                    let interval: Int?
+                }
+                let list: [Song]?
+            }
+            let song: SongBlock?
+        }
+        let data: DataBlock?
+    }
+
+    private struct QQMusicLyricResponse: Decodable {
+        let lyric: String?
+        let trans: String?
+    }
+
+    private struct QQMusicLyricBundle {
+        let rawLRC: String
+        let translatedLRC: String?
+    }
+
+    private static func fetchFromQQMusic(
+        ctx: TrackMatchContext,
+        prioritizedQueries: [String]? = nil
+    ) async -> FetchedLyrics? {
+        let queries: [String]
+        if let prioritizedQueries, !prioritizedQueries.isEmpty {
+            queries = prioritizedQueries
+        } else {
+            let cleanTitle = LRCParser.normalizeQuery(ctx.originalTitle)
+            let cleanArtist = LRCParser.normalizeQuery(ctx.originalArtist)
+            var list: [String] = []
+            if !cleanTitle.isEmpty {
+                list.append("\(cleanTitle) \(cleanArtist)".trimmingCharacters(in: .whitespaces))
+                if let nativeArtist = ctx.validArtists.first(where: {
+                    TrackMatchContext.normalizeKey($0) != TrackMatchContext.normalizeKey(cleanArtist)
+                }) {
+                    list.append("\(cleanTitle) \(nativeArtist)".trimmingCharacters(in: .whitespaces))
+                }
+            }
+            queries = list
+        }
+
+        var scoredSongs: [(song: QQMusicSearchResponse.DataBlock.SongBlock.Song, score: Double, isPrimaryMatch: Bool)] = []
+        var seenMids = Set<String>()
+
+        for q in queries where !q.isEmpty {
+            let candidates = await searchQQMusicSongs(query: q, limit: 10)
+            for song in candidates where !song.songmid.isEmpty && seenMids.insert(song.songmid).inserted {
+                let songArtists = song.singer?.map(\.name) ?? []
+                guard !ctx.isUnwantedVariant(candidateTitle: song.songname, candidateArtists: songArtists) else { continue }
+
+                let durSeconds = song.interval.map { Double($0) }
+                guard ctx.isDurationAcceptable(durSeconds) else { continue }
+
+                let tDetail = ctx.titleMatchDetail(title: song.songname)
+                let aScore = ctx.artistMatchScore(artists: songArtists)
+                guard tDetail.score >= 0.6 && aScore >= 0.55 else { continue }
+
+                let directBonus = tDetail.matchesOriginalDirectly ? 0.30 : 0.0
+                let albumBonus = ctx.albumMatchScore(album: song.albumname) >= 0.8 ? 0.25 : 0.0
+                let durPenalty = ctx.durationDiff(from: durSeconds) / 10.0
+                let score = tDetail.score * 2.5 + directBonus + aScore * 1.8 + albumBonus - durPenalty
+                scoredSongs.append((song, score, tDetail.isPrimaryMatch))
+            }
+            if scoredSongs.contains(where: { $0.isPrimaryMatch && $0.score >= 4.0 }) {
+                break
+            }
+        }
+
+        let ranked = scoredSongs.sorted { $0.score > $1.score }
+        guard let topEntry = ranked.first else { return nil }
+
+        var bestSyncedWithoutTrans: FetchedLyrics?
+        var bestPlain: FetchedLyrics?
+
+        for entry in ranked.prefix(4) {
+            if topEntry.isPrimaryMatch && !entry.isPrimaryMatch && bestSyncedWithoutTrans != nil {
+                continue
+            }
+            let sameTierAsTop = (topEntry.score - entry.score) <= 0.55 && (!topEntry.isPrimaryMatch || entry.isPrimaryMatch)
+            if bestSyncedWithoutTrans != nil && !sameTierAsTop {
+                break
+            }
+
+            if let bundle = await fetchQQMusicLyricBundle(songMid: entry.song.songmid) {
+                let parsed = LRCParser.parse(bundle.rawLRC)
+                guard !parsed.lines.isEmpty else { continue }
+                let merged = LRCParser.mergeAnnotations(
+                    into: parsed.lines,
+                    translatedLRC: bundle.translatedLRC,
+                    romajiLRC: nil
+                )
+                let fetched = FetchedLyrics(
+                    rawText: bundle.rawLRC,
+                    translatedRawText: bundle.translatedLRC,
+                    romajiRawText: nil,
+                    source: .qqMusic,
+                    isSynced: parsed.isSynced,
+                    hasBuiltInTranslation: merged.hasTranslation,
+                    lines: merged.lines
+                )
+                if fetched.isSynced && fetched.hasBuiltInTranslation {
+                    return fetched
+                }
+                if fetched.isSynced && bestSyncedWithoutTrans == nil {
+                    bestSyncedWithoutTrans = fetched
+                } else if bestPlain == nil {
+                    bestPlain = fetched
+                }
+            }
+        }
+
+        return bestSyncedWithoutTrans ?? bestPlain
+    }
+
+    private static func searchQQMusicCandidates(query: String) async -> [LyricSearchCandidate] {
+        let songs = await searchQQMusicSongs(query: query, limit: 6)
+        var output: [LyricSearchCandidate] = []
+        for song in songs where !song.songmid.isEmpty {
+            if let bundle = await fetchQQMusicLyricBundle(songMid: song.songmid) {
+                let parsed = LRCParser.parse(bundle.rawLRC)
+                guard !parsed.lines.isEmpty else { continue }
+                let merged = LRCParser.mergeAnnotations(
+                    into: parsed.lines,
+                    translatedLRC: bundle.translatedLRC,
+                    romajiLRC: nil
+                )
+                output.append(LyricSearchCandidate(
+                    id: "qqmusic-\(song.songmid)",
+                    title: song.songname,
+                    artist: song.singer?.map(\.name).joined(separator: ", ") ?? "",
+                    album: song.albumname ?? "",
+                    duration: song.interval.map { Double($0) },
+                    source: .qqMusic,
+                    isSynced: parsed.isSynced,
+                    hasBuiltInTranslation: merged.hasTranslation,
+                    rawText: bundle.rawLRC,
+                    translatedRawText: bundle.translatedLRC,
+                    romajiRawText: nil
+                ))
+            }
+        }
+        return output
+    }
+
+    private static func searchQQMusicSongs(
+        query: String,
+        limit: Int
+    ) async -> [QQMusicSearchResponse.DataBlock.SongBlock.Song] {
+        var comps = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/client_search_cp")!
+        comps.queryItems = [
+            URLQueryItem(name: "p", value: "1"),
+            URLQueryItem(name: "n", value: "\(limit)"),
+            URLQueryItem(name: "w", value: query),
+            URLQueryItem(name: "format", value: "json")
+        ]
+        guard let url = comps.url else { return [] }
+        let res = await fetchJSON(
+            QQMusicSearchResponse.self,
+            url: url,
+            headers: ["User-Agent": "Mozilla/5.0", "Referer": "https://y.qq.com/"]
+        )
+        return res?.data?.song?.list ?? []
+    }
+
+    private static func fetchQQMusicLyricBundle(songMid: String) async -> QQMusicLyricBundle? {
+        var comps = URLComponents(string: "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")!
+        comps.queryItems = [
+            URLQueryItem(name: "songmid", value: songMid),
+            URLQueryItem(name: "g_tk", value: "5381"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "inCharset", value: "utf8"),
+            URLQueryItem(name: "outCharset", value: "utf-8"),
+            URLQueryItem(name: "nobase64", value: "0")
+        ]
+        guard let url = comps.url else { return nil }
+        let res = await fetchJSON(
+            QQMusicLyricResponse.self,
+            url: url,
+            headers: ["User-Agent": "Mozilla/5.0", "Referer": "https://y.qq.com/"]
+        )
+        guard let raw = decodeQQBase64Lyric(res?.lyric), !raw.isEmpty else { return nil }
+        let trans = decodeQQBase64Lyric(res?.trans)
+        return QQMusicLyricBundle(
+            rawLRC: raw,
+            translatedLRC: (trans?.isEmpty == false) ? trans : nil
+        )
+    }
+
+    private static func decodeQQBase64Lyric(_ base64: String?) -> String? {
+        guard let base64, !base64.isEmpty,
+              let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters),
+              var text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        // Unescape common HTML entities that appear in QQ Music LRC payloads
+        text = text
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
     }
 
     private static func fetchJSON<T: Decodable>(_ type: T.Type, url: URL, headers: [String: String] = [:]) async -> T? {

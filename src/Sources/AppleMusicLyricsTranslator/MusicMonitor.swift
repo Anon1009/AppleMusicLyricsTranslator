@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import ApplicationServices
 import Combine
 import CoreImage
 
@@ -253,11 +254,16 @@ final class MusicMonitor: ObservableObject {
         wasPolledPositionStale = false
         updateInterpolatedPosition(clamped)
 
+        // QQ Music on macOS has no AppleScript seek API; clicking a lyric or progress bar aligns the local clock.
+        if currentTrack.player == .qqMusic {
+            return
+        }
+
         let targetAppName: String
         switch currentTrack.player {
         case .spotify:
             targetAppName = "Spotify"
-        case .appleMusic, .none:
+        case .appleMusic, .none, .qqMusic:
             targetAppName = "Music"
         }
 
@@ -318,6 +324,16 @@ final class MusicMonitor: ObservableObject {
     }
 
     private func runControlCommand(_ command: String) {
+        if currentTrack.player == .qqMusic {
+            controlQueue.async { [weak self] in
+                Self.performQQMusicControl(command: command)
+                Task { @MainActor [weak self] in
+                    self?.refreshNow()
+                }
+            }
+            return
+        }
+
         let targetAppName = currentTrack.player == .spotify ? "Spotify" : "Music"
         let runner = self.controlRunner
         controlQueue.async { [weak self] in
@@ -372,6 +388,26 @@ final class MusicMonitor: ObservableObject {
             }
 
             let trackChanged = track.trackKey != currentTrack.trackKey || track.player != currentTrack.player
+
+            // Preserve enriched QQ Music metadata (album & duration) fetched asynchronously across AX polls
+            if track.player == .qqMusic && !trackChanged {
+                let mergedAlbum = track.album.isEmpty ? currentTrack.album : track.album
+                let mergedDuration = track.duration > 0 ? track.duration : currentTrack.duration
+                let mergedArt = track.artworkURL.isEmpty ? currentTrack.artworkURL : track.artworkURL
+                track = TrackInfo(
+                    name: track.name,
+                    artist: track.artist,
+                    album: mergedAlbum,
+                    duration: mergedDuration,
+                    position: track.position,
+                    isPlaying: track.isPlaying,
+                    isRunning: track.isRunning,
+                    embeddedLyrics: track.embeddedLyrics,
+                    player: track.player,
+                    artworkURL: mergedArt
+                )
+            }
+
             let stateChanged = track.isPlaying != currentTrack.isPlaying || track.isRunning != currentTrack.isRunning
             let metaChanged = trackChanged || stateChanged
                 || track.album != currentTrack.album
@@ -413,7 +449,21 @@ final class MusicMonitor: ObservableObject {
             lastPolledTrackKey = track.trackKey
             lastPolledDate = now
 
-            if isStaleWhilePlaying {
+            if track.position < 0 {
+                // Player does not expose live playback timestamp (e.g. macOS QQ Music): drive via local clock
+                if trackChanged {
+                    lastSyncedPosition = 0
+                    lastSyncDate = now
+                    lastPolledPosition = -1
+                    wasPolledPositionStale = false
+                    updateInterpolatedPosition(0)
+                } else if stateChanged {
+                    lastSyncedPosition = interpolatedPosition
+                    lastSyncDate = now
+                } else if track.isPlaying {
+                    tickInterpolation()
+                }
+            } else if isStaleWhilePlaying {
                 // Apple Music's AppleScript `player position` occasionally freezes on HLS/Lossless streams.
                 // Keep our local clock advancing instead of rewinding to the stale position every 1.5s.
                 tickInterpolation()
@@ -469,6 +519,7 @@ final class MusicMonitor: ObservableObject {
         let runningApps = NSWorkspace.shared.runningApplications
         let musicRunning = runningApps.contains { $0.bundleIdentifier == "com.apple.Music" }
         let spotifyRunning = runningApps.contains { $0.bundleIdentifier == "com.spotify.client" }
+        let qqApp = runningApps.first { $0.bundleIdentifier == "com.tencent.QQMusicMac" }
 
         var candidates: [TrackInfo] = []
         var permError: String?
@@ -490,6 +541,17 @@ final class MusicMonitor: ObservableObject {
                 candidates.append(info)
             case .failure(.permissionDenied(let msg)):
                 if permError == nil { permError = msg }
+            case .failure(.scriptError):
+                break
+            }
+        }
+
+        if let qqApp {
+            switch queryQQMusicViaAccessibility(pid: qqApp.processIdentifier) {
+            case .success(let info):
+                candidates.append(info)
+            case .failure(.permissionDenied(let msg)):
+                if permError == nil && !musicRunning && !spotifyRunning { permError = msg }
             case .failure(.scriptError):
                 break
             }
@@ -576,6 +638,119 @@ final class MusicMonitor: ObservableObject {
             player: player,
             artworkURL: artURL
         ))
+    }
+
+    // MARK: - QQ Music (macOS Accessibility Adapter)
+
+    private nonisolated static func axAttr(_ el: AXUIElement, _ key: String) -> AnyObject? {
+        var val: AnyObject?
+        AXUIElementCopyAttributeValue(el, key as CFString, &val)
+        return val
+    }
+
+    private nonisolated static func findQQMusicControlBar(in root: AXUIElement, depth: Int = 0) -> AXUIElement? {
+        if depth > 8 { return nil }
+        if (axAttr(root, kAXDescriptionAttribute) as? String) == "播放控制栏" {
+            return root
+        }
+        guard let children = axAttr(root, kAXChildrenAttribute) as? [AXUIElement] else { return nil }
+        for child in children {
+            if let found = findQQMusicControlBar(in: child, depth: depth + 1) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func queryQQMusicViaAccessibility(pid: pid_t) -> Result<TrackInfo, MusicScriptError> {
+        guard AXIsProcessTrusted() else {
+            return .failure(.permissionDenied("请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选本应用以读取 QQ 音乐"))
+        }
+
+        let axApp = AXUIElementCreateApplication(pid)
+        guard let windows = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement], !windows.isEmpty else {
+            return .success(TrackInfo(
+                name: "", artist: "", album: "", duration: 0, position: -1,
+                isPlaying: false, isRunning: true, embeddedLyrics: "", player: .qqMusic, artworkURL: ""
+            ))
+        }
+
+        var controlBar: AXUIElement?
+        for w in windows {
+            if let bar = findQQMusicControlBar(in: w) {
+                controlBar = bar
+                break
+            }
+        }
+
+        guard let controlBar, let children = axAttr(controlBar, kAXChildrenAttribute) as? [AXUIElement] else {
+            return .success(TrackInfo(
+                name: "", artist: "", album: "", duration: 0, position: -1,
+                isPlaying: false, isRunning: true, embeddedLyrics: "", player: .qqMusic, artworkURL: ""
+            ))
+        }
+
+        var isPlaying = false
+        var trackName = ""
+        var artistName = ""
+
+        for child in children {
+            let desc = (axAttr(child, kAXDescriptionAttribute) as? String) ?? ""
+            if desc == "暂停播放" || desc == "暂停" {
+                isPlaying = true
+            } else if desc.hasPrefix("歌曲名：") || desc.hasPrefix("歌曲名:") {
+                let cleaned = desc
+                    .replacingOccurrences(of: "歌曲名：", with: "")
+                    .replacingOccurrences(of: "歌曲名:", with: "")
+                if let sepRange = cleaned.range(of: " - 歌手名：") ?? cleaned.range(of: " - 歌手名:") {
+                    trackName = String(cleaned[..<sepRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    artistName = String(cleaned[sepRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    trackName = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+
+        return .success(TrackInfo(
+            name: trackName,
+            artist: artistName,
+            album: "",
+            duration: 0,
+            position: -1,
+            isPlaying: isPlaying,
+            isRunning: true,
+            embeddedLyrics: "",
+            player: .qqMusic,
+            artworkURL: ""
+        ))
+    }
+
+    private nonisolated static func performQQMusicControl(command: String) {
+        guard AXIsProcessTrusted(),
+              let qqApp = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.tencent.QQMusicMac" }) else {
+            return
+        }
+        let axApp = AXUIElementCreateApplication(qqApp.processIdentifier)
+        guard let windows = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] else { return }
+        for w in windows {
+            guard let bar = findQQMusicControlBar(in: w),
+                  let children = axAttr(bar, kAXChildrenAttribute) as? [AXUIElement] else { continue }
+            for child in children {
+                let desc = (axAttr(child, kAXDescriptionAttribute) as? String) ?? ""
+                let matched: Bool = {
+                    switch command {
+                    case "playpause": return desc == "暂停播放" || desc == "开始播放" || desc == "暂停" || desc == "播放"
+                    case "previous track": return desc == "上一首"
+                    case "next track": return desc == "下一首"
+                    default: return false
+                    }
+                }()
+                if matched {
+                    AXUIElementPerformAction(child, kAXPressAction as CFString)
+                    return
+                }
+            }
+        }
     }
 
     private nonisolated static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
@@ -726,6 +901,70 @@ final class MusicMonitor: ObservableObject {
                 if let embeddedData {
                     await self?.applyArtworkData(embeddedData, targetKey: targetKey)
                     return
+                }
+            }
+
+            // 2.5 QQ Music public metadata & high-res album artwork
+            if track.player == .qqMusic {
+                let q = "\(LRCParser.normalizeQuery(track.name)) \(LRCParser.normalizeQuery(track.artist))"
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !q.isEmpty, var comps = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/client_search_cp") {
+                    comps.queryItems = [
+                        URLQueryItem(name: "p", value: "1"),
+                        URLQueryItem(name: "n", value: "3"),
+                        URLQueryItem(name: "w", value: q),
+                        URLQueryItem(name: "format", value: "json")
+                    ]
+                    if let url = comps.url {
+                        var req = URLRequest(url: url)
+                        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+                        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+                        struct QQMetaResp: Decodable {
+                            struct DataB: Decodable {
+                                struct SongB: Decodable {
+                                    struct Song: Decodable {
+                                        let albummid: String?
+                                        let albumname: String?
+                                        let interval: Int?
+                                    }
+                                    let list: [Song]?
+                                }
+                                let song: SongB?
+                            }
+                            let data: DataB?
+                        }
+                        if let (data, _) = try? await URLSession.shared.data(for: req),
+                           let parsed = try? JSONDecoder().decode(QQMetaResp.self, from: data),
+                           let first = parsed.data?.song?.list?.first {
+                            if !Task.isCancelled, let self, self.loadedArtworkTrackKey == targetKey {
+                                let dur = first.interval.map { Double($0) } ?? self.currentTrack.duration
+                                let alb = (first.albumname?.isEmpty == false) ? first.albumname! : self.currentTrack.album
+                                if dur != self.currentTrack.duration || alb != self.currentTrack.album {
+                                    self.currentTrack = TrackInfo(
+                                        name: self.currentTrack.name,
+                                        artist: self.currentTrack.artist,
+                                        album: alb,
+                                        duration: dur,
+                                        position: self.interpolatedPosition,
+                                        isPlaying: self.currentTrack.isPlaying,
+                                        isRunning: self.currentTrack.isRunning,
+                                        embeddedLyrics: self.currentTrack.embeddedLyrics,
+                                        player: self.currentTrack.player,
+                                        artworkURL: self.currentTrack.artworkURL
+                                    )
+                                }
+                            }
+                            if let albumMid = first.albummid, !albumMid.isEmpty,
+                               let imgURL = URL(string: "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(albumMid).jpg"),
+                               let (imgData, _) = try? await URLSession.shared.data(from: imgURL),
+                               !imgData.isEmpty,
+                               !Task.isCancelled,
+                               self?.loadedArtworkTrackKey == targetKey {
+                                await self?.applyArtworkData(imgData, targetKey: targetKey)
+                                return
+                            }
+                        }
+                    }
                 }
             }
 
