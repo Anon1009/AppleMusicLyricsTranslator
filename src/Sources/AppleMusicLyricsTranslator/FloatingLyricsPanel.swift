@@ -429,7 +429,14 @@ final class SmoothScrollController: NSObject {
 
 @MainActor
 final class OverlayUIState: ObservableObject {
-    @Published var isHovering = false
+    @Published var isHovering = false {
+        didSet {
+            if !isHovering && isNearTopRightCorner {
+                isNearTopRightCorner = false
+            }
+        }
+    }
+    @Published var isNearTopRightCorner = false
     @Published var panelSize: NSSize = NSSize(width: 420, height: 112)
     @Published var isUserScrolling = false {
         didSet {
@@ -437,10 +444,12 @@ final class OverlayUIState: ObservableObject {
         }
     }
     @Published var scrollToCurrentToken = 0
+    @Published var isLyricsHidden = false
 
     private var scrollResetTask: Task<Void, Never>?
     let scrollController = SmoothScrollController()
     var isHoveringProgressBar: Bool = false
+    var isHoveringTopControls: Bool = false
     var isHoveringBottomControls: Bool = false
 
     func notifyUserScrolled() {
@@ -737,10 +746,21 @@ final class FloatingLyricsPanelController: NSObject, ObservableObject, NSWindowD
             uiState.notifyUserScrolled()
         }
         p.shouldPassThroughMouseDown = { [weak uiState] in
-            uiState?.isHoveringProgressBar == true || uiState?.isHoveringBottomControls == true
+            uiState?.isHoveringProgressBar == true
+                || uiState?.isHoveringTopControls == true
+                || uiState?.isHoveringBottomControls == true
         }
-        container.onMouseMoved = { [weak p] loc in
+        container.onMouseMoved = { [weak p, weak uiState] loc in
             p?.updateHoverEdges(at: loc)
+            if let p, let uiState {
+                let size = p.frame.size
+                let inZone = loc.x >= size.width - 148 && loc.x <= size.width + 4
+                    && loc.y >= size.height - 72 && loc.y <= size.height + 4
+                let near = inZone || uiState.isHoveringTopControls
+                if uiState.isNearTopRightCorner != near {
+                    uiState.isNearTopRightCorner = near
+                }
+            }
         }
 
         self.panel = p
@@ -900,28 +920,79 @@ struct FloatingLyricsOverlayView: View {
     var body: some View {
         let w = uiState.panelSize.width
         let h = uiState.panelSize.height
-        let outerPadH: CGFloat = min(38, max(16, w * 0.044))
-        let outerPadV: CGFloat = min(28, max(13, h * 0.062))
+        let isPortrait = h > w * 1.12 && h >= 260
+        let outerPadH: CGFloat = isPortrait ? min(26, max(16, w * 0.062)) : min(38, max(16, w * 0.044))
+        let outerPadV: CGFloat = isPortrait ? min(24, max(14, h * 0.036)) : min(28, max(13, h * 0.062))
         let colSpacing: CGFloat = min(40, max(16, w * 0.046))
 
-        HStack(alignment: .center, spacing: colSpacing) {
-            LeftArtworkColumnView(
-                musicMonitor: musicMonitor,
-                settings: settings,
-                uiState: uiState,
-                controlPulse: controlPulse,
-                progressModel: progressModel,
-                outerPadV: outerPadV
-            )
+        Group {
+            if isPortrait {
+                PortraitPlayerContainerView(
+                    musicMonitor: musicMonitor,
+                    settings: settings,
+                    uiState: uiState,
+                    controlPulse: controlPulse,
+                    progressModel: progressModel,
+                    panelSize: uiState.panelSize,
+                    reduceMotion: reduceMotion,
+                    lyricsContent: { rightLyricsColumn }
+                )
+            } else {
+                let isCoverOnly = uiState.isLyricsHidden
+                let landscapeMorph: Animation? = reduceMotion ? nil : .spring(response: 0.46, dampingFraction: 0.84)
+                let innerW = max(120, w - outerPadH * 2)
+                let track = coordinator.track
+                let hasTrack = !track.isEmpty
+                let normalArtW = LeftArtworkColumnView.computedArtSize(
+                    w: w, h: h, outerPadV: outerPadV,
+                    hasTrack: hasTrack, trackDuration: track.duration,
+                    showPlaybackControls: settings.showPlaybackControls, isCoverOnly: false
+                )
+                let coverOnlyArtW = LeftArtworkColumnView.computedArtSize(
+                    w: w, h: h, outerPadV: outerPadV,
+                    hasTrack: hasTrack, trackDuration: track.duration,
+                    showPlaybackControls: settings.showPlaybackControls, isCoverOnly: true
+                )
+                let activeArtW = isCoverOnly ? coverOnlyArtW : normalArtW
+                let targetOffsetX = isCoverOnly ? max(0, (innerW - activeArtW) * 0.5) : 0
 
-            rightLyricsColumn
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ZStack(alignment: .leading) {
+                    rightLyricsColumn
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.leading, normalArtW + colSpacing)
+                        .opacity(isCoverOnly ? 0.0 : 1.0)
+                        .offset(x: isCoverOnly ? 26 : 0)
+                        .scaleEffect(isCoverOnly ? 0.96 : 1.0, anchor: .center)
+                        .allowsHitTesting(!isCoverOnly)
+                        .animation(landscapeMorph, value: isCoverOnly)
+
+                    LeftArtworkColumnView(
+                        musicMonitor: musicMonitor,
+                        settings: settings,
+                        uiState: uiState,
+                        controlPulse: controlPulse,
+                        progressModel: progressModel,
+                        outerPadV: outerPadV,
+                        isCoverOnly: isCoverOnly
+                    )
+                    .offset(x: targetOffsetX)
+                    .animation(landscapeMorph, value: isCoverOnly)
+                }
+                .padding(.horizontal, outerPadH)
+                .padding(.vertical, outerPadV)
+            }
         }
-        .padding(.horizontal, outerPadH)
-        .padding(.vertical, outerPadV)
         .frame(width: w, height: h)
         .overlay(alignment: .topTrailing) {
             if !settings.clickThroughLocked {
+                let portraitPadH: CGFloat = min(28, max(18, w * 0.072))
+                let portraitSmallArtY: CGFloat = min(24, max(14, h * 0.036))
+                let portraitSmallArtSize: CGFloat = min(52, max(42, w * 0.15))
+                let topPillTopPad: CGFloat = isPortrait
+                    ? (uiState.isLyricsHidden ? 12 : portraitSmallArtY + (portraitSmallArtSize - 30) * 0.5)
+                    : 9
+                let topPillTrailingPad: CGFloat = isPortrait ? portraitPadH : 12
+
                 // Hover-only frosted utility pill (no accidental Quit icon; ≥24pt targets + VoiceOver labels)
                 HStack(spacing: 4) {
                     Button {
@@ -968,15 +1039,31 @@ struct FloatingLyricsOverlayView: View {
                         increasedContrast: colorSchemeContrast == .increased
                     )
                 )
-                .padding(.trailing, 12)
-                .padding(.top, 9)
-                .opacity(uiState.isHovering ? 1.0 : 0.0)
-                .allowsHitTesting(uiState.isHovering)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: uiState.isHovering)
+                .padding(.trailing, topPillTrailingPad)
+                .padding(.top, topPillTopPad)
+                .onHover { hovering in
+                    uiState.isHoveringTopControls = hovering
+                    if hovering && !uiState.isNearTopRightCorner {
+                        uiState.isNearTopRightCorner = true
+                    }
+                }
+                .onDisappear {
+                    uiState.isHoveringTopControls = false
+                }
+                .opacity(uiState.isNearTopRightCorner ? 1.0 : 0.0)
+                .allowsHitTesting(uiState.isNearTopRightCorner)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: uiState.isNearTopRightCorner)
+                .animation(reduceMotion ? nil : .spring(response: 0.46, dampingFraction: 0.84), value: uiState.isLyricsHidden)
             }
         }
         .overlay(alignment: .bottomTrailing) {
             if !settings.clickThroughLocked {
+                let portraitPadH: CGFloat = min(28, max(18, w * 0.072))
+                let portraitDockBottom: CGFloat = min(22, max(14, h * 0.036))
+                let portraitHasProgress = settings.showPlaybackControls && !coordinator.track.isEmpty && coordinator.track.duration > 1 && h >= 310
+                let portraitDockH: CGFloat = settings.showPlaybackControls ? (portraitHasProgress ? 92 : 44) : 0
+                let bottomInset: CGFloat = isPortrait ? (portraitDockBottom + portraitDockH + 14) : 9
+                let trailingInset: CGFloat = isPortrait ? portraitPadH : 12
                 BottomTrailingAccessoryView(
                     coordinator: coordinator,
                     settings: settings,
@@ -984,7 +1071,9 @@ struct FloatingLyricsOverlayView: View {
                     resizeState: resizeState,
                     reduceMotion: reduceMotion,
                     reduceTransparency: reduceTransparency,
-                    increasedContrast: colorSchemeContrast == .increased
+                    increasedContrast: colorSchemeContrast == .increased,
+                    bottomPadding: bottomInset,
+                    trailingPadding: trailingInset
                 )
             }
         }
@@ -1369,6 +1458,256 @@ private struct AmbientBackgroundView: View {
     }
 }
 
+/// Unified iOS Apple Music portrait layout that smoothly morphs (scales & repositions)
+/// the same artwork and title/artist views between Cover-Only Mode and Lyrics Mode.
+private struct PortraitPlayerContainerView<LyricsContent: View>: View {
+    @ObservedObject var musicMonitor: MusicMonitor
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var uiState: OverlayUIState
+    @ObservedObject var controlPulse: ControlPulseState
+    let progressModel: PlaybackProgressModel
+    let panelSize: NSSize
+    let reduceMotion: Bool
+    @ViewBuilder let lyricsContent: () -> LyricsContent
+
+    var body: some View {
+        let w = panelSize.width
+        let h = panelSize.height
+        let isCoverOnly = uiState.isLyricsHidden
+        let track = musicMonitor.currentTrack
+        let hasTrack = !track.isEmpty
+
+        let padH: CGFloat = min(28, max(18, w * 0.072))
+        let contentW: CGFloat = max(120, w - padH * 2)
+        let showControls = settings.showPlaybackControls
+        let showProgress = showControls && hasTrack && track.duration > 1 && h >= 310
+        let dockH: CGFloat = showControls ? (showProgress ? 92 : 44) : 0
+        let dockBottomPad: CGFloat = isCoverOnly
+            ? min(38, max(20, h * 0.068))
+            : min(22, max(14, h * 0.036))
+
+        // Lyrics-mode header geometry (top-left compact thumbnail + title/artist)
+        let smallArtSize: CGFloat = min(52, max(42, w * 0.15))
+        let smallArtX: CGFloat = padH
+        let smallArtY: CGFloat = min(24, max(14, h * 0.036))
+        let smallCorner: CGFloat = min(9, max(6, smallArtSize * 0.16))
+        let metaSmallX: CGFloat = padH + smallArtSize + 12
+        let metaSmallY: CGFloat = smallArtY + max(0, (smallArtSize - 36) * 0.5)
+        let reserveTopPillW: CGFloat = (!isCoverOnly && uiState.isNearTopRightCorner && !settings.clickThroughLocked) ? 100 : 0
+        let metaSmallW: CGFloat = max(48, contentW - smallArtSize - 12 - reserveTopPillW)
+
+        // Cover-only hero geometry (Apple Music iOS Now Playing proportions)
+        let metaBlockH: CGFloat = 44
+        let metaGapAboveDock: CGFloat = 18
+        let metaBigY: CGFloat = max(smallArtY + 120, h - dockBottomPad - dockH - metaGapAboveDock - metaBlockH)
+        let topSafeY: CGFloat = min(54, max(28, h * 0.095))
+        let availArtH: CGFloat = max(96, metaBigY - topSafeY - 22)
+        let bigArtSize: CGFloat = min(contentW, min(340, availArtH))
+        let bigArtX: CGFloat = (w - bigArtSize) * 0.5
+        let bigArtY: CGFloat = topSafeY + max(0, (availArtH - bigArtSize) * 0.45)
+        let bigCorner: CGFloat = min(16, max(10, bigArtSize * 0.058))
+
+        // Interpolated morph targets
+        let artSize = isCoverOnly ? bigArtSize : smallArtSize
+        let artX = isCoverOnly ? bigArtX : smallArtX
+        let artY = isCoverOnly ? bigArtY : smallArtY
+        let artCorner = isCoverOnly ? bigCorner : smallCorner
+        let metaX = isCoverOnly ? padH : metaSmallX
+        let metaY = isCoverOnly ? metaBigY : metaSmallY
+        let metaW = isCoverOnly ? contentW : metaSmallW
+
+        let isArtworkExpanded = !hasTrack || track.isPlaying
+        let pauseScale: CGFloat = (reduceMotion || isArtworkExpanded) ? 1.0 : (isCoverOnly ? 0.86 : 0.88)
+        let shadowRadius = isCoverOnly ? min(18, max(8, artSize * 0.06)) : 7
+        let morphAnim: Animation? = reduceMotion ? nil : .spring(response: 0.46, dampingFraction: 0.84)
+
+        let lyricsTopY = smallArtY + smallArtSize + 10
+        let lyricsBottomY = h - dockBottomPad - dockH - 10
+        let lyricsH = max(40, lyricsBottomY - lyricsTopY)
+
+        ZStack(alignment: .topLeading) {
+            // 1. Middle lyrics stream (scales & fades smoothly out of the way in Cover-Only mode)
+            lyricsContent()
+                .frame(width: contentW, height: lyricsH, alignment: .topLeading)
+                .offset(x: padH, y: lyricsTopY)
+                .opacity(isCoverOnly ? 0.0 : 1.0)
+                .scaleEffect(isCoverOnly ? 0.94 : 1.0, anchor: .center)
+                .allowsHitTesting(!isCoverOnly)
+                .animation(morphAnim, value: isCoverOnly)
+
+            // 2. Single persistent Artwork view that smoothly scales & flies between hero & thumbnail
+            ZStack {
+                if let art = musicMonitor.artworkImage {
+                    Image(nsImage: art)
+                        .resizable()
+                        .scaledToFill()
+                        .id(ObjectIdentifier(art))
+                        .transition(.opacity)
+                } else {
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.18), Color.white.opacity(0.06)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .overlay(
+                        Image(systemName: "music.note")
+                            .font(.system(size: max(16, artSize * 0.28), weight: .medium))
+                            .foregroundColor(.white.opacity(0.55))
+                    )
+                }
+            }
+            .frame(width: artSize, height: artSize)
+            .clipShape(RoundedRectangle(cornerRadius: artCorner, style: .continuous))
+            .shadow(
+                color: .black.opacity(isArtworkExpanded ? 0.34 : 0.18),
+                radius: isArtworkExpanded ? shadowRadius : shadowRadius * 0.55,
+                y: isArtworkExpanded ? (isCoverOnly ? 6 : 3) : 2
+            )
+            .scaleEffect(pauseScale)
+            .offset(x: artX, y: artY)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: musicMonitor.artworkImage)
+            .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.72), value: isArtworkExpanded)
+            .animation(morphAnim, value: isCoverOnly)
+            .onTapGesture {
+                uiState.isLyricsHidden.toggle()
+            }
+            .help(isCoverOnly ? "点击封面返回歌词显示模式" : "点击封面切换纯封面模式")
+
+            // 3. Single persistent Title & Artist view that glides between header and above progress bar
+            VStack(alignment: .leading, spacing: 2) {
+                Text(hasTrack ? track.name : "等待播放")
+                    .font(.system(size: isCoverOnly ? 17.5 : 14.5, weight: .bold))
+                    .foregroundColor(.white.opacity(0.95))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if hasTrack && !track.artist.isEmpty {
+                    Text(track.artist)
+                        .font(.system(size: isCoverOnly ? 14.0 : 12.5, weight: .regular))
+                        .foregroundColor(.white.opacity(0.74))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            .frame(width: metaW, alignment: .leading)
+            .offset(x: metaX, y: metaY)
+            .animation(morphAnim, value: isCoverOnly)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: uiState.isNearTopRightCorner)
+
+            // 4. Persistent Bottom Dock (Progress Bar + Playback Controls)
+            if showControls {
+                PortraitBottomDockView(
+                    musicMonitor: musicMonitor,
+                    uiState: uiState,
+                    controlPulse: controlPulse,
+                    progressModel: progressModel,
+                    contentWidth: contentW,
+                    panelHeight: h
+                )
+                .offset(x: padH, y: h - dockBottomPad - dockH)
+                .animation(morphAnim, value: isCoverOnly)
+            }
+        }
+        .frame(width: w, height: h, alignment: .topLeading)
+    }
+}
+
+/// iOS Apple Music-style bottom progress bar + playback controls dock for portrait orientation.
+private struct PortraitBottomDockView: View {
+    @ObservedObject var musicMonitor: MusicMonitor
+    @ObservedObject var uiState: OverlayUIState
+    @ObservedObject var controlPulse: ControlPulseState
+    let progressModel: PlaybackProgressModel
+    let contentWidth: CGFloat
+    let panelHeight: CGFloat
+
+    var body: some View {
+        let track = musicMonitor.currentTrack
+        let hasTrack = !track.isEmpty
+        let showProgress = hasTrack && track.duration > 1 && panelHeight >= 310
+        let isPlaying = track.isPlaying
+        let btnOpacity = uiState.isHovering ? 0.96 : 0.86
+        let btnSpacing = min(44, max(22, contentWidth * 0.14))
+
+        VStack(spacing: 10) {
+            if showProgress {
+                PlaybackProgressBarView(
+                    progressModel: progressModel,
+                    uiState: uiState,
+                    width: contentWidth,
+                    onSeek: { target in
+                        musicMonitor.seek(to: target)
+                    }
+                )
+                .frame(width: contentWidth, height: 30)
+            }
+
+            HStack(spacing: btnSpacing) {
+                Button {
+                    controlPulse.trigger(.previous)
+                    musicMonitor.previousTrack()
+                } label: {
+                    Image(systemName: "backward.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                        .opacity(controlPulse.pulsedControl == .previous ? 0.42 : 1.0)
+                        .scaleEffect(controlPulse.pulsedControl == .previous ? 0.88 : 1.0)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .animation(.easeOut(duration: 0.18), value: controlPulse.pulsedControl)
+                .help("上一首")
+                .accessibilityLabel("上一首")
+
+                Button {
+                    controlPulse.trigger(.playPause)
+                    musicMonitor.togglePlayPause()
+                } label: {
+                    ZStack {
+                        Image(systemName: "pause.fill")
+                            .font(.system(size: 26, weight: .bold))
+                            .opacity(isPlaying ? (controlPulse.pulsedControl == .playPause ? 0.55 : 1.0) : 0.0)
+                            .scaleEffect(isPlaying ? (controlPulse.pulsedControl == .playPause ? 0.88 : 1.0) : 0.6)
+
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 26, weight: .bold))
+                            .opacity(isPlaying ? 0.0 : (controlPulse.pulsedControl == .playPause ? 0.55 : 1.0))
+                            .scaleEffect(isPlaying ? 0.6 : (controlPulse.pulsedControl == .playPause ? 0.88 : 1.0))
+                    }
+                    .frame(width: 40, height: 36)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .animation(.easeInOut(duration: 0.22), value: isPlaying)
+                .animation(.easeOut(duration: 0.16), value: controlPulse.pulsedControl)
+                .help(isPlaying ? "暂停" : "播放")
+                .accessibilityLabel(isPlaying ? "暂停" : "播放")
+
+                Button {
+                    controlPulse.trigger(.next)
+                    musicMonitor.nextTrack()
+                } label: {
+                    Image(systemName: "forward.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                        .opacity(controlPulse.pulsedControl == .next ? 0.42 : 1.0)
+                        .scaleEffect(controlPulse.pulsedControl == .next ? 0.88 : 1.0)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .animation(.easeOut(duration: 0.18), value: controlPulse.pulsedControl)
+                .help("下一首")
+                .accessibilityLabel("下一首")
+            }
+            .foregroundColor(.white.opacity(btnOpacity))
+            .shadow(color: .black.opacity(0.26), radius: 2, y: 1)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .animation(.easeOut(duration: 0.15), value: uiState.isHovering)
+        }
+        .frame(width: contentWidth)
+    }
+}
+
 private struct LeftArtworkColumnView: View {
     @ObservedObject var musicMonitor: MusicMonitor
     @ObservedObject var settings: AppSettings
@@ -1376,17 +1715,21 @@ private struct LeftArtworkColumnView: View {
     @ObservedObject var controlPulse: ControlPulseState
     let progressModel: PlaybackProgressModel
     let outerPadV: CGFloat
+    let isCoverOnly: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var body: some View {
-        let w = uiState.panelSize.width
-        let h = uiState.panelSize.height
-        let track = musicMonitor.currentTrack
-        let hasTrack = !track.isEmpty
-
-        let wantControls = settings.showPlaybackControls && h >= 118 && w >= 260
-        let wantMeta = hasTrack && h >= 245 && w >= 380
-        let wantProgress = hasTrack && track.duration > 1 && h >= 290 && w >= 420
+    static func computedArtSize(
+        w: CGFloat,
+        h: CGFloat,
+        outerPadV: CGFloat,
+        hasTrack: Bool,
+        trackDuration: TimeInterval,
+        showPlaybackControls: Bool,
+        isCoverOnly: Bool
+    ) -> CGFloat {
+        let wantControls = showPlaybackControls && h >= 118 && w >= 260
+        let wantMeta = hasTrack && (isCoverOnly ? (h >= 210 && w >= 260) : (h >= 245 && w >= 380))
+        let wantProgress = hasTrack && trackDuration > 1 && (isCoverOnly ? (h >= 250 && w >= 280) : (h >= 290 && w >= 420))
 
         let controlsHeight: CGFloat = wantControls ? min(34, max(22, h * 0.092)) : 0
         let metaHeight: CGFloat = wantMeta ? (h >= 340 ? 38 : 33) : 0
@@ -1396,7 +1739,51 @@ private struct LeftArtworkColumnView: View {
         let progressGap: CGFloat = wantProgress ? min(14, max(8, h * 0.028)) : 0
         let controlsGap: CGFloat = wantControls ? (wantProgress ? min(14, max(8, h * 0.026)) : min(14, max(7, h * 0.035))) : 0
 
-        let maxArtW = max(48, w * (wantMeta ? 0.37 : 0.31))
+        let maxArtW = isCoverOnly ? max(48, w - 36) : max(48, w * (wantMeta ? 0.37 : 0.31))
+        let extraFullH = (wantMeta ? metaHeight + metaGap : 0)
+            + (wantProgress ? progressHeight + progressGap : 0)
+            + (wantControls ? controlsHeight + controlsGap : 0)
+        let candidateArtFull = min(310, min(maxArtW, h - outerPadV * 2 - extraFullH))
+
+        let showProgress = wantProgress && candidateArtFull >= 122
+        let extraAfterProgressH = (wantMeta ? metaHeight + metaGap : 0)
+            + (showProgress ? progressHeight + progressGap : 0)
+            + (wantControls ? controlsHeight + controlsGap : 0)
+        let candidateArtMeta = min(310, min(maxArtW, h - outerPadV * 2 - extraAfterProgressH))
+
+        let showMeta = wantMeta && candidateArtMeta >= 106
+        let extraAfterMetaH = (showMeta ? metaHeight + metaGap : 0)
+            + (showProgress ? progressHeight + progressGap : 0)
+            + (wantControls ? controlsHeight + controlsGap : 0)
+        let candidateArtCtrl = min(310, min(maxArtW, h - outerPadV * 2 - extraAfterMetaH))
+
+        let showControls = wantControls && candidateArtCtrl >= 74
+        let finalExtraH = (showMeta ? metaHeight + metaGap : 0)
+            + (showProgress ? progressHeight + progressGap : 0)
+            + (showControls ? controlsHeight + controlsGap : 0)
+        let availHForArt = max(48, h - outerPadV * 2 - finalExtraH)
+        return min(310, max(48, min(availHForArt, maxArtW)))
+    }
+
+    var body: some View {
+        let w = uiState.panelSize.width
+        let h = uiState.panelSize.height
+        let track = musicMonitor.currentTrack
+        let hasTrack = !track.isEmpty
+
+        let wantControls = settings.showPlaybackControls && h >= 118 && w >= 260
+        let wantMeta = hasTrack && (isCoverOnly ? (h >= 210 && w >= 260) : (h >= 245 && w >= 380))
+        let wantProgress = hasTrack && track.duration > 1 && (isCoverOnly ? (h >= 250 && w >= 280) : (h >= 290 && w >= 420))
+
+        let controlsHeight: CGFloat = wantControls ? min(34, max(22, h * 0.092)) : 0
+        let metaHeight: CGFloat = wantMeta ? (h >= 340 ? 38 : 33) : 0
+        let progressHeight: CGFloat = wantProgress ? 24 : 0
+
+        let metaGap: CGFloat = wantMeta ? min(14, max(9, h * 0.03)) : 0
+        let progressGap: CGFloat = wantProgress ? min(14, max(8, h * 0.028)) : 0
+        let controlsGap: CGFloat = wantControls ? (wantProgress ? min(14, max(8, h * 0.026)) : min(14, max(7, h * 0.035))) : 0
+
+        let maxArtW = isCoverOnly ? max(48, w - 36) : max(48, w * (wantMeta ? 0.37 : 0.31))
         let extraFullH = (wantMeta ? metaHeight + metaGap : 0)
             + (wantProgress ? progressHeight + progressGap : 0)
             + (wantControls ? controlsHeight + controlsGap : 0)
@@ -1458,6 +1845,12 @@ private struct LeftArtworkColumnView: View {
             .scaleEffect(artworkScale)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.4), value: musicMonitor.artworkImage)
             .animation(reduceMotion ? nil : .spring(response: 0.44, dampingFraction: 0.72), value: isArtworkExpanded)
+            .onTapGesture {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.46, dampingFraction: 0.84)) {
+                    uiState.isLyricsHidden.toggle()
+                }
+            }
+            .help(isCoverOnly ? "点击封面返回歌词显示模式" : "点击封面切换封面模式")
 
             if showMeta {
                 let titleSize = min(15.5, max(12.5, artSize * 0.064))
@@ -1576,6 +1969,7 @@ private struct LeftArtworkColumnView: View {
             }
         }
         .frame(width: artSize)
+        .animation(reduceMotion ? nil : .spring(response: 0.46, dampingFraction: 0.84), value: isCoverOnly)
     }
 }
 
@@ -1671,6 +2065,8 @@ private struct BottomTrailingAccessoryView: View {
     let reduceMotion: Bool
     let reduceTransparency: Bool
     let increasedContrast: Bool
+    let bottomPadding: CGFloat
+    let trailingPadding: CGFloat
 
     private var readingBadgeText: String {
         switch settings.readingMode {
@@ -1709,9 +2105,9 @@ private struct BottomTrailingAccessoryView: View {
     }
 
     var body: some View {
-        let showQuickToggles = !coordinator.lines.isEmpty && uiState.panelSize.height >= 125
+        let showQuickToggles = !uiState.isLyricsHidden && !coordinator.lines.isEmpty && uiState.panelSize.height >= 125
 
-        if uiState.isUserScrolling {
+        if !uiState.isLyricsHidden && uiState.isUserScrolling {
             Button {
                 uiState.returnToCurrentLine()
             } label: {
@@ -1737,8 +2133,8 @@ private struct BottomTrailingAccessoryView: View {
             .buttonStyle(HUDIconButtonStyle())
             .onHover { uiState.isHoveringBottomControls = $0 }
             .onDisappear { uiState.isHoveringBottomControls = false }
-            .padding(.trailing, 12)
-            .padding(.bottom, 9)
+            .padding(.trailing, trailingPadding)
+            .padding(.bottom, bottomPadding)
             .accessibilityLabel("回到当前播放歌词")
             .transition(reduceMotion ? .identity : .opacity)
         } else if showQuickToggles {
@@ -1791,8 +2187,8 @@ private struct BottomTrailingAccessoryView: View {
             )
             .onHover { uiState.isHoveringBottomControls = $0 }
             .onDisappear { uiState.isHoveringBottomControls = false }
-            .padding(.trailing, 12)
-            .padding(.bottom, 9)
+            .padding(.trailing, trailingPadding)
+            .padding(.bottom, bottomPadding)
             .opacity(uiState.isHovering && !resizeState.activeResizeEdges.isAny ? 1.0 : 0.0)
             .allowsHitTesting(uiState.isHovering && !resizeState.activeResizeEdges.isAny)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: uiState.isHovering)

@@ -32,6 +32,8 @@ public partial class FloatingLyricsWindow : Window
     private Point _pointerDownScreenPos;
     private bool _didStartDrag;
     private bool _isHovering;
+    private bool _isNearTopRightCorner;
+    private bool _isLyricsHidden;
     private bool? _lastIsPlayingIcon;
     private bool _isUserScrolling;
     private string _lastTrackKey = "";
@@ -399,28 +401,95 @@ public partial class FloatingLyricsWindow : Window
         double h = ActualHeight > 0 ? ActualHeight : Height;
         CardClipGeometry.Rect = new Rect(0, 0, w, h);
 
-        double outerPadH = Math.Min(38, Math.Max(16, w * 0.044));
-        double outerPadV = Math.Min(28, Math.Max(13, h * 0.062));
+        bool isPortrait = h > w * 1.12 && h >= 260;
+        bool isCoverOnly = _isLyricsHidden;
+
+        double outerPadH = isPortrait ? Math.Min(28, Math.Max(18, w * 0.072)) : Math.Min(38, Math.Max(16, w * 0.044));
+        double outerPadV = isPortrait ? Math.Min(24, Math.Max(14, h * 0.036)) : Math.Min(28, Math.Max(13, h * 0.062));
         double colSpacing = Math.Min(40, Math.Max(16, w * 0.046));
         MainContentGrid.Margin = new Thickness(outerPadH, outerPadV, outerPadH, outerPadV);
-        ColumnGap.Width = new GridLength(colSpacing);
+
+        if (isCoverOnly)
+        {
+            LeftColumnDef.Width = new GridLength(1, GridUnitType.Star);
+            ColumnGap.Width = new GridLength(0);
+            RightColumnDef.Width = new GridLength(0);
+            TopRowDef.Height = new GridLength(1, GridUnitType.Star);
+            RowGap.Height = new GridLength(0);
+            BottomRowDef.Height = new GridLength(0);
+
+            Grid.SetColumn(LeftColumnPanel, 0);
+            Grid.SetColumnSpan(LeftColumnPanel, 3);
+            Grid.SetRow(LeftColumnPanel, 0);
+            Grid.SetRowSpan(LeftColumnPanel, 3);
+            LeftColumnPanel.HorizontalAlignment = HorizontalAlignment.Center;
+            LeftColumnPanel.VerticalAlignment = VerticalAlignment.Center;
+            LyricsViewport.Visibility = Visibility.Collapsed;
+        }
+        else if (isPortrait)
+        {
+            LeftColumnDef.Width = new GridLength(1, GridUnitType.Star);
+            ColumnGap.Width = new GridLength(0);
+            RightColumnDef.Width = new GridLength(0);
+            TopRowDef.Height = GridLength.Auto;
+            RowGap.Height = new GridLength(12);
+            BottomRowDef.Height = new GridLength(1, GridUnitType.Star);
+
+            Grid.SetColumn(LeftColumnPanel, 0);
+            Grid.SetColumnSpan(LeftColumnPanel, 3);
+            Grid.SetRow(LeftColumnPanel, 0);
+            Grid.SetRowSpan(LeftColumnPanel, 1);
+            LeftColumnPanel.HorizontalAlignment = HorizontalAlignment.Center;
+            LeftColumnPanel.VerticalAlignment = VerticalAlignment.Top;
+
+            Grid.SetColumn(LyricsViewport, 0);
+            Grid.SetColumnSpan(LyricsViewport, 3);
+            Grid.SetRow(LyricsViewport, 2);
+            Grid.SetRowSpan(LyricsViewport, 1);
+            LyricsViewport.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            LeftColumnDef.Width = GridLength.Auto;
+            ColumnGap.Width = new GridLength(colSpacing);
+            RightColumnDef.Width = new GridLength(1, GridUnitType.Star);
+            TopRowDef.Height = GridLength.Auto;
+            RowGap.Height = new GridLength(0);
+            BottomRowDef.Height = new GridLength(1, GridUnitType.Star);
+
+            Grid.SetColumn(LeftColumnPanel, 0);
+            Grid.SetColumnSpan(LeftColumnPanel, 1);
+            Grid.SetRow(LeftColumnPanel, 0);
+            Grid.SetRowSpan(LeftColumnPanel, 3);
+            LeftColumnPanel.HorizontalAlignment = HorizontalAlignment.Center;
+            LeftColumnPanel.VerticalAlignment = VerticalAlignment.Center;
+
+            Grid.SetColumn(LyricsViewport, 2);
+            Grid.SetColumnSpan(LyricsViewport, 1);
+            Grid.SetRow(LyricsViewport, 0);
+            Grid.SetRowSpan(LyricsViewport, 3);
+            LyricsViewport.Visibility = Visibility.Visible;
+        }
 
         var track = _coordinator.MediaMonitor.CurrentTrack;
         bool hasTrack = !track.IsEmpty;
 
-        bool wantControls = _settings.ShowPlaybackControls && h >= 118 && w >= 260;
-        bool wantMeta = hasTrack && h >= 245 && w >= 380;
-        bool wantProgress = hasTrack && track.Duration > 1 && h >= 290 && w >= 420;
+        bool wantControls = _settings.ShowPlaybackControls && h >= 118 && w >= 220;
+        bool wantMeta = hasTrack && (isCoverOnly || isPortrait ? (h >= 210 && w >= 220) : (h >= 245 && w >= 380));
+        bool wantProgress = hasTrack && track.Duration > 1 && (isCoverOnly ? (h >= 250 && w >= 240) : (isPortrait ? (h >= 420 && w >= 240) : (h >= 290 && w >= 420)));
 
         double controlsH = wantControls ? Math.Min(34, Math.Max(22, h * 0.092)) : 0;
         double metaH = wantMeta ? (h >= 340 ? 38 : 33) : 0;
         double progressH = wantProgress ? 26 : 0;
 
-        double metaGap = wantMeta ? Math.Min(14, Math.Max(9, h * 0.03)) : 0;
-        double progressGap = wantProgress ? Math.Min(14, Math.Max(8, h * 0.028)) : 0;
-        double controlsGap = wantControls ? (wantProgress ? Math.Min(14, Math.Max(8, h * 0.026)) : Math.Min(14, Math.Max(7, h * 0.035))) : 0;
+        double metaGap = wantMeta ? Math.Min(16, Math.Max(9, h * 0.03)) : 0;
+        double progressGap = wantProgress ? Math.Min(18, Math.Max(8, h * 0.03)) : 0;
+        double controlsGap = wantControls ? (wantProgress ? Math.Min(20, Math.Max(10, h * 0.03)) : Math.Min(14, Math.Max(7, h * 0.035))) : 0;
 
-        double maxArtW = Math.Max(48, w * (wantMeta ? 0.37 : 0.31));
+        double contentW = Math.Max(120, w - outerPadH * 2);
+        double maxArtW = isCoverOnly
+            ? Math.Max(48, contentW)
+            : (isPortrait ? Math.Min(contentW * 0.56, 150) : Math.Max(48, w * (wantMeta ? 0.37 : 0.31)));
         double extraFullH = (wantMeta ? metaH + metaGap : 0)
             + (wantProgress ? progressH + progressGap : 0)
             + (wantControls ? controlsH + controlsGap : 0);
@@ -442,8 +511,10 @@ public partial class FloatingLyricsWindow : Window
         double finalExtraH = (showMeta ? metaH + metaGap : 0)
             + (showProgress ? progressH + progressGap : 0)
             + (showControls ? controlsH + controlsGap : 0);
-        double availH = Math.Max(48, h - outerPadV * 2 - finalExtraH);
-        double artSize = Math.Min(310, Math.Max(48, Math.Min(availH, maxArtW)));
+        double availH = isPortrait && !isCoverOnly
+            ? Math.Max(48, h * 0.30)
+            : Math.Max(48, h - outerPadV * 2 - finalExtraH);
+        double artSize = Math.Min(340, Math.Max(48, Math.Min(availH, maxArtW)));
         double corner = Math.Min(16, Math.Max(8, artSize * 0.075));
         _currentArtSize = artSize;
 
@@ -1306,7 +1377,7 @@ public partial class FloatingLyricsWindow : Window
     {
         if (_settings.ClickThroughLocked) return;
         _isHovering = true;
-        HoverToolbarPill.Visibility = Visibility.Visible;
+        UpdateTopRightProximity(e.GetPosition(this));
         UpdateBottomLyricsControls();
         PlaybackControlsBar.Opacity = 0.96;
         RenderLyrics();
@@ -1315,16 +1386,52 @@ public partial class FloatingLyricsWindow : Window
     private void CardRoot_MouseLeave(object sender, MouseEventArgs e)
     {
         _isHovering = false;
+        _isNearTopRightCorner = false;
         HoverToolbarPill.Visibility = Visibility.Collapsed;
         UpdateBottomLyricsControls();
         PlaybackControlsBar.Opacity = 0.80;
         RenderLyrics();
     }
 
+    private void UpdateTopRightProximity(Point pos)
+    {
+        double w = ActualWidth > 0 ? ActualWidth : Width;
+        bool near = !_settings.ClickThroughLocked && pos.X >= (w - 148) && pos.Y <= 72;
+        if (_isNearTopRightCorner != near)
+        {
+            _isNearTopRightCorner = near;
+        }
+        HoverToolbarPill.Visibility = _isNearTopRightCorner ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ArtworkFrame_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_didStartDrag) return;
+        e.Handled = true;
+        _isLyricsHidden = !_isLyricsHidden;
+        UpdateClipAndArtworkSize();
+        UpdateBottomLyricsControls();
+        if (!_isLyricsHidden && SystemParameters.ClientAreaAnimation)
+        {
+            LyricsViewport.Opacity = 0.0;
+            LyricsViewport.BeginAnimation(OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(240)));
+        }
+        else
+        {
+            LyricsViewport.BeginAnimation(OpacityProperty, null);
+            LyricsViewport.Opacity = 1.0;
+        }
+        if (!_isLyricsHidden)
+        {
+            RenderLyrics();
+        }
+    }
+
     private void UpdateBottomLyricsControls()
     {
         double h = ActualHeight > 0 ? ActualHeight : Height;
         bool canShowQuickToggles = !_settings.ClickThroughLocked
+            && !_isLyricsHidden
             && _isHovering
             && !_isUserScrolling
             && _coordinator.Lines.Count > 0
@@ -1445,6 +1552,10 @@ public partial class FloatingLyricsWindow : Window
 
     private void CardRoot_PreviewMouseMove(object sender, MouseEventArgs e)
     {
+        if (_isHovering && !_settings.ClickThroughLocked)
+        {
+            UpdateTopRightProximity(e.GetPosition(this));
+        }
         if (!_isPointerDown || e.LeftButton != MouseButtonState.Pressed) return;
         var current = PointToScreen(e.GetPosition(this));
         double dx = current.X - _pointerDownScreenPos.X;

@@ -117,22 +117,30 @@
 
             <Rectangle x:Name="DarkOverlayRect" Fill="Black" Opacity="0.36" IsHitTestVisible="False" />
 
-            <!-- Main Compact Layout: Left Adaptive Cover + Playback Controls + Right Adaptive Lyrics -->
+            <!-- Main Adaptive Layout: Landscape (Left Cover + Right Lyrics) / Portrait (Top Cover + Bottom Lyrics) / Cover-Only -->
             <Grid x:Name="MainContentGrid" Margin="14,10,14,10">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition x:Name="LeftColumnDef" Width="Auto" />
                     <ColumnDefinition x:Name="ColumnGap" Width="14" />
-                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition x:Name="RightColumnDef" Width="*" />
                 </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition x:Name="TopRowDef" Height="Auto" />
+                    <RowDefinition x:Name="RowGap" Height="0" />
+                    <RowDefinition x:Name="BottomRowDef" Height="*" />
+                </Grid.RowDefinitions>
 
-                <!-- Left Adaptive Square Album Artwork + Optional Meta/Progress + Playback Controls -->
-                <StackPanel x:Name="LeftColumnPanel" Grid.Column="0" VerticalAlignment="Center" HorizontalAlignment="Center">
+                <!-- Adaptive Album Artwork + Optional Meta/Progress + Playback Controls -->
+                <StackPanel x:Name="LeftColumnPanel" Grid.Column="0" Grid.Row="0" Grid.RowSpan="3" VerticalAlignment="Center" HorizontalAlignment="Center">
                     <Border x:Name="ArtworkFrame"
                             Width="84"
                             Height="84"
                             HorizontalAlignment="Center"
                             CornerRadius="10"
-                            ClipToBounds="True">
+                            ClipToBounds="True"
+                            Cursor="Hand"
+                            ToolTip="点击封面切换纯封面模式 / 歌词模式"
+                            MouseLeftButtonUp="ArtworkFrame_MouseLeftButtonUp">
                         <Border.Background>
                             <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
                                 <GradientStop Color="#2EFFFFFF" Offset="0" />
