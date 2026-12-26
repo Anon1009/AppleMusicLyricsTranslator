@@ -63,9 +63,9 @@
     </Window.Resources>
 
     <Border x:Name="CardRoot"
-            CornerRadius="18"
-            BorderBrush="#29FFFFFF"
-            BorderThickness="1"
+            CornerRadius="20"
+            BorderBrush="#36FFFFFF"
+            BorderThickness="0.8"
             ClipToBounds="True"
             MouseEnter="CardRoot_MouseEnter"
             MouseLeave="CardRoot_MouseLeave"
@@ -282,9 +282,9 @@
             <Border x:Name="HoverToolbarPill"
                     HorizontalAlignment="Right"
                     VerticalAlignment="Top"
-                    Margin="0,9,12,0"
-                    Padding="6,3"
-                    CornerRadius="15"
+                    Margin="0,6.5,6.5,0"
+                    Padding="2.5"
+                    CornerRadius="13.5"
                     BorderThickness="0.9"
                     Visibility="Collapsed"
                     Panel.ZIndex="10">
@@ -334,9 +334,9 @@
             <Border x:Name="BottomLyricsControlsPill"
                     HorizontalAlignment="Right"
                     VerticalAlignment="Bottom"
-                    Margin="0,0,12,9"
-                    Padding="5,3"
-                    CornerRadius="15"
+                    Margin="0,0,6.5,6.5"
+                    Padding="2.5"
+                    CornerRadius="13.5"
                     BorderThickness="0.9"
                     Visibility="Collapsed"
                     Panel.ZIndex="10">
@@ -360,9 +360,9 @@
                 <StackPanel Orientation="Horizontal">
                     <Button x:Name="ToggleTranslationButton"
                             Content="译"
-                            Width="24"
-                            Height="24"
-                            FontSize="11"
+                            Width="22"
+                            Height="22"
+                            FontSize="10.5"
                             FontWeight="Bold"
                             Cursor="Hand"
                             ToolTip="隐藏中文译文"
@@ -371,7 +371,7 @@
                             <ControlTemplate TargetType="Button">
                                 <Border x:Name="CircleBg"
                                         Background="{TemplateBinding Background}"
-                                        CornerRadius="12">
+                                        CornerRadius="11">
                                     <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                                 </Border>
                                 <ControlTemplate.Triggers>
@@ -384,10 +384,10 @@
                     </Button>
                     <Button x:Name="CycleReadingModeButton"
                             Content="R"
-                            Width="24"
-                            Height="24"
+                            Width="22"
+                            Height="22"
                             Margin="4,0,0,0"
-                            FontSize="11"
+                            FontSize="10.5"
                             FontWeight="Bold"
                             Cursor="Hand"
                             ToolTip="显示罗马音"
@@ -396,7 +396,7 @@
                             <ControlTemplate TargetType="Button">
                                 <Border x:Name="CircleBg"
                                         Background="{TemplateBinding Background}"
-                                        CornerRadius="12">
+                                        CornerRadius="11">
                                     <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                                 </Border>
                                 <ControlTemplate.Triggers>

@@ -35,6 +35,7 @@ struct MenuBarView: View {
 
             // Quick Toggles
             Toggle("显示桌面悬浮歌词 (⌘⇧L)", isOn: $settings.showFloatingWindow)
+            Toggle("菜单栏显示实时歌词", isOn: $settings.showMenuBarLyrics)
             Toggle("锁定浮窗穿透 (⌘⇧K)", isOn: $settings.clickThroughLocked)
             Toggle("显示中文翻译", isOn: $settings.showTranslation)
 
@@ -61,15 +62,18 @@ struct MenuBarView: View {
                 Spacer()
                 Button("-0.2s") { coordinator.adjustOffset(by: -0.2) }
                     .controlSize(.small)
-                    .help("歌词延后 0.2 秒")
+                    .disabled(coordinator.lines.isEmpty)
+                    .help("歌词延后 0.2 秒 (⌃⌥[)")
                 Button(String(format: "%+.1fs", coordinator.timeOffset)) {
                     coordinator.resetOffset()
                 }
                 .controlSize(.small)
-                .help("点击重置为 0.0s（按歌曲自动记住）")
+                .disabled(coordinator.lines.isEmpty || coordinator.timeOffset == 0)
+                .help("点击重置为 0.0s (⌃⌥0，按歌曲自动记住)")
                 Button("+0.2s") { coordinator.adjustOffset(by: 0.2) }
                     .controlSize(.small)
-                    .help("歌词提前 0.2 秒")
+                    .disabled(coordinator.lines.isEmpty)
+                    .help("歌词提前 0.2 秒 (⌃⌥])")
             }
 
             if coordinator.hasManualOverride {
@@ -87,6 +91,11 @@ struct MenuBarView: View {
                     coordinator.retranslateCurrentTrack()
                 }
                 .disabled(coordinator.track.isEmpty)
+
+                Button("导出 LRC") {
+                    coordinator.exportCurrentBilingualLRC()
+                }
+                .disabled(coordinator.lines.isEmpty)
 
                 Spacer()
 

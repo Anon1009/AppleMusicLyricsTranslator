@@ -9,6 +9,8 @@ final class SettingsViewModel: ObservableObject {
     }
     @Published var testStatus: String = ""
     @Published var isTesting = false
+    @Published var appleMusicTestStatus: String = ""
+    @Published var isTestingAppleMusic = false
     @Published var cacheSummary: String = "计算中…"
 
     @Published var searchQuery: String = ""
@@ -34,7 +36,7 @@ final class SettingsViewModel: ObservableObject {
 
 struct SettingsView: View {
     @ObservedObject var settings: AppSettings
-    @ObservedObject var coordinator: LyricsCoordinator
+    let coordinator: LyricsCoordinator
     @ObservedObject var vm: SettingsViewModel
 
     var body: some View {
@@ -47,12 +49,12 @@ struct SettingsView: View {
                 .tabItem { Label("浮窗外观", systemImage: "text.bubble") }
                 .tag(1)
 
-            manualLyricsTab
+            ManualLyricsTabView(coordinator: coordinator, vm: vm)
                 .tabItem { Label("搜词 / 导入", systemImage: "magnifyingglass") }
                 .tag(2)
         }
         .padding(18)
-        .frame(width: 560, height: 470)
+        .frame(width: 560, height: 540)
         .onAppear {
             refreshCacheStats()
             if vm.searchQuery.isEmpty && !coordinator.track.isEmpty {
@@ -119,7 +121,7 @@ struct SettingsView: View {
                     }
                 }
 
-                Toggle("优先使用网易云自带译文（缺失时再调用 AI）", isOn: $settings.preferBuiltInTranslation)
+                Toggle("优先使用网易云 / QQ 音乐自带译文（缺失时再调用 AI）", isOn: $settings.preferBuiltInTranslation)
 
                 Picker("自动翻译范围", selection: Binding(
                     get: { settings.translationScope },
@@ -143,6 +145,35 @@ struct SettingsView: View {
                     }
                 }
             }
+
+            Section {
+                SecureField("Media-User-Token（可选）", text: $settings.appleMusicMediaUserToken)
+                HStack {
+                    Button {
+                        runAppleMusicTokenTest()
+                    } label: {
+                        if vm.isTestingAppleMusic {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("测试并刷新当前歌词")
+                        }
+                    }
+                    .disabled(vm.isTestingAppleMusic || settings.appleMusicMediaUserToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if !vm.appleMusicTestStatus.isEmpty {
+                        Text(vm.appleMusicTestStatus)
+                            .font(.caption)
+                            .foregroundColor(vm.appleMusicTestStatus.contains("成功") ? .green : .red)
+                            .lineLimit(2)
+                    }
+                }
+            } header: {
+                Text("Apple Music 官方逐字歌词")
+            } footer: {
+                Text("在浏览器登录 music.apple.com 后，从开发者工具 Cookies 中复制 media-user-token 粘贴到此处，即可优先获取官方 TTML 逐字流光；仅以 0600 权限保存在本机。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
         }
         .formStyle(.grouped)
     }
@@ -151,9 +182,10 @@ struct SettingsView: View {
         Form {
             Section("显示与交互") {
                 Toggle("显示桌面悬浮歌词", isOn: $settings.showFloatingWindow)
+                Toggle("在顶部菜单栏显示实时迷你歌词", isOn: $settings.showMenuBarLyrics)
                 Toggle("暂停或退出音乐 5 秒后自动隐藏", isOn: $settings.autoHideWhenPaused)
                 Toggle("锁定浮窗（鼠标点击穿透）", isOn: $settings.clickThroughLocked)
-                Toggle("启用全局快捷键（⌘⇧L 显隐 / ⌘⇧K 切换穿透）", isOn: $settings.enableGlobalHotkeys)
+                Toggle("启用全局快捷键（⌘⇧L 显隐 / ⌘⇧K 穿透 / ⌃⌥[ ] 微调时间轴）", isOn: $settings.enableGlobalHotkeys)
                 Toggle("封面下方显示播放控制按钮（上一首 / 播放暂停 / 下一首）", isOn: $settings.showPlaybackControls)
                 Toggle("显示中文翻译", isOn: $settings.showTranslation)
 
@@ -184,7 +216,58 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
 
-    private var manualLyricsTab: some View {
+    private func runConnectionTest() {
+        vm.isTesting = true
+        vm.testStatus = ""
+        let config = LyricsTranslator.ProviderConfig(
+            preset: settings.providerPreset,
+            baseURL: settings.apiBaseURL,
+            model: settings.modelName,
+            apiKey: settings.apiKey
+        )
+        Task {
+            do {
+                let msg = try await LyricsTranslator.testConnection(config: config)
+                vm.testStatus = msg
+            } catch {
+                vm.testStatus = error.localizedDescription
+            }
+            vm.isTesting = false
+        }
+    }
+
+    private func runAppleMusicTokenTest() {
+        vm.isTestingAppleMusic = true
+        vm.appleMusicTestStatus = ""
+        let token = settings.appleMusicMediaUserToken
+        Task {
+            do {
+                let msg = try await LyricsFetcher.testAppleMusicToken(token)
+                vm.appleMusicTestStatus = msg
+                coordinator.reloadCurrentTrackLyrics()
+            } catch {
+                vm.appleMusicTestStatus = error.localizedDescription
+            }
+            vm.isTestingAppleMusic = false
+        }
+    }
+
+    private func refreshCacheStats() {
+        Task {
+            let stats = await LyricsCache.shared.stats()
+            let kb = Double(stats.bytes) / 1024.0
+            vm.cacheSummary = String(format: "%d 首 (%.1f KB)", stats.count, kb)
+        }
+    }
+}
+
+/// Isolated subview for Tab 2 so playback lyric ticks (`coordinator.activeLineIndex`)
+/// NEVER invalidate Tabs 0 & 1 while editing settings or dragging sliders.
+private struct ManualLyricsTabView: View {
+    @ObservedObject var coordinator: LyricsCoordinator
+    @ObservedObject var vm: SettingsViewModel
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 TextField("输入歌名或歌手搜索 LRC 歌词", text: $vm.searchQuery)
@@ -235,10 +318,12 @@ struct SettingsView: View {
                                 rawText: item.rawText,
                                 translatedRawText: item.translatedRawText,
                                 romajiRawText: item.romajiRawText,
+                                yrcRawText: item.yrcRawText,
                                 source: item.source
                             )
                         }
                         .controlSize(.small)
+                        .disabled(coordinator.track.isEmpty)
                     }
                 }
                 .frame(height: 165)
@@ -254,33 +339,18 @@ struct SettingsView: View {
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
 
             HStack {
+                Button("导出当前双语 LRC…") {
+                    coordinator.exportCurrentBilingualLRC()
+                }
+                .disabled(coordinator.lines.isEmpty)
+
                 Spacer()
                 Button("应用粘贴歌词") {
                     coordinator.applyManualLyrics(rawText: vm.pastedLRC, source: .manual)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(vm.pastedLRC.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(coordinator.track.isEmpty || vm.pastedLRC.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-        }
-    }
-
-    private func runConnectionTest() {
-        vm.isTesting = true
-        vm.testStatus = ""
-        let config = LyricsTranslator.ProviderConfig(
-            preset: settings.providerPreset,
-            baseURL: settings.apiBaseURL,
-            model: settings.modelName,
-            apiKey: settings.apiKey
-        )
-        Task {
-            do {
-                let msg = try await LyricsTranslator.testConnection(config: config)
-                vm.testStatus = msg
-            } catch {
-                vm.testStatus = error.localizedDescription
-            }
-            vm.isTesting = false
         }
     }
 
@@ -291,14 +361,6 @@ struct SettingsView: View {
         Task {
             vm.searchResults = await LyricsFetcher.searchCandidates(query: q)
             vm.isSearching = false
-        }
-    }
-
-    private func refreshCacheStats() {
-        Task {
-            let stats = await LyricsCache.shared.stats()
-            let kb = Double(stats.bytes) / 1024.0
-            vm.cacheSummary = String(format: "%d 首 (%.1f KB)", stats.count, kb)
         }
     }
 }

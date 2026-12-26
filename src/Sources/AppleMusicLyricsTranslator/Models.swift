@@ -19,6 +19,33 @@ struct TrackInfo: Equatable {
     let embeddedLyrics: String
     let player: MediaPlayerSource
     let artworkURL: String
+    let appleMusicTrackId: String
+
+    init(
+        name: String,
+        artist: String,
+        album: String,
+        duration: TimeInterval,
+        position: TimeInterval,
+        isPlaying: Bool,
+        isRunning: Bool,
+        embeddedLyrics: String,
+        player: MediaPlayerSource,
+        artworkURL: String,
+        appleMusicTrackId: String = ""
+    ) {
+        self.name = name
+        self.artist = artist
+        self.album = album
+        self.duration = duration
+        self.position = position
+        self.isPlaying = isPlaying
+        self.isRunning = isRunning
+        self.embeddedLyrics = embeddedLyrics
+        self.player = player
+        self.artworkURL = artworkURL
+        self.appleMusicTrackId = appleMusicTrackId
+    }
 
     var trackKey: String {
         "\(artist.lowercased().trimmingCharacters(in: .whitespacesAndNewlines))||\(name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines))"
@@ -42,10 +69,26 @@ struct TrackInfo: Equatable {
     )
 }
 
+struct LyricWord: Codable, Equatable {
+    let start: TimeInterval
+    let duration: TimeInterval
+    let text: String
+}
+
+/// Represents an instrumental intro (`afterLineIndex == -1`) or mid-song interlude
+/// (`afterLineIndex == idx`) rendered as Apple Music-style 3-dot progress indicator.
+struct LyricInterlude: Equatable {
+    let afterLineIndex: Int
+    let startTime: TimeInterval
+    let endTime: TimeInterval
+}
+
 struct LyricLine: Identifiable, Codable, Equatable {
     let id: Int
     let time: TimeInterval
+    var lineDuration: TimeInterval? = nil
     let original: String
+    var words: [LyricWord]? = nil
     var kana: String?
     var romaji: String?
     var translation: String?
@@ -68,6 +111,7 @@ enum SongLanguage: String, Codable, Equatable {
 }
 
 enum LyricsSource: String, Codable {
+    case appleMusic = "Apple Music"
     case embedded = "Apple Music 内嵌"
     case lrclib = "LRCLIB"
     case netease = "网易云音乐"
@@ -130,6 +174,7 @@ struct TrackPreferences: Codable, Equatable {
     var manualRawLyrics: String?
     var manualTranslatedLyrics: String?
     var manualRomajiLyrics: String?
+    var manualYrcLyrics: String?
     var manualSource: LyricsSource?
 }
 
@@ -138,7 +183,7 @@ enum LyricsStatus: Equatable {
     case waitingForMusic
     case fetchingLyrics
     case translating(progress: String)
-    case ready(source: LyricsSource, isSynced: Bool, language: SongLanguage, builtInTranslation: Bool)
+    case ready(source: LyricsSource, isSynced: Bool, language: SongLanguage, builtInTranslation: Bool, hasWordTiming: Bool = false)
     case notFound(String)
     case permissionDenied(String)
     case error(String)
@@ -149,8 +194,8 @@ enum LyricsStatus: Equatable {
         case .waitingForMusic: return "等待 Apple Music 播放"
         case .fetchingLyrics: return "正在匹配歌词…"
         case .translating(let progress): return progress
-        case .ready(let source, let isSynced, let language, let builtInTranslation):
-            let syncTag = isSynced ? "同步" : "纯文本"
+        case .ready(let source, let isSynced, let language, let builtInTranslation, let hasWordTiming):
+            let syncTag = hasWordTiming ? "逐字" : (isSynced ? "同步" : "纯文本")
             let transTag: String
             if !language.needsTranslation {
                 transTag = "\(language.rawValue)原文"
@@ -241,6 +286,7 @@ final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
     private var lastSavedAPIKey: String = ""
+    private var lastSavedAppleMusicToken: String = ""
 
     @AppStorage("providerPreset") var providerPresetRaw: String = LLMProviderPreset.gemini.rawValue
     @AppStorage("apiBaseURL") var apiBaseURL: String = LLMProviderPreset.gemini.defaultBaseURL
@@ -249,8 +295,18 @@ final class AppSettings: ObservableObject {
     @Published var apiKey: String = "" {
         didSet {
             guard apiKey != lastSavedAPIKey else { return }
-            lastSavedAPIKey = apiKey
-            _ = CredentialsStore.saveAPIKey(apiKey)
+            if CredentialsStore.saveAPIKey(apiKey) {
+                lastSavedAPIKey = apiKey
+            }
+        }
+    }
+
+    @Published var appleMusicMediaUserToken: String = "" {
+        didSet {
+            guard appleMusicMediaUserToken != lastSavedAppleMusicToken else { return }
+            if CredentialsStore.saveAppleMusicMediaUserToken(appleMusicMediaUserToken) {
+                lastSavedAppleMusicToken = appleMusicMediaUserToken
+            }
         }
     }
 
@@ -261,6 +317,7 @@ final class AppSettings: ObservableObject {
     @AppStorage("showTranslation") var showTranslation: Bool = true
     @AppStorage("showPlaybackControls") var showPlaybackControls: Bool = true
     @AppStorage("showFloatingWindow") var showFloatingWindow: Bool = true
+    @AppStorage("showMenuBarLyrics") var showMenuBarLyrics: Bool = true
     @AppStorage("clickThroughLocked") var clickThroughLocked: Bool = false
     @AppStorage("autoHideWhenPaused") var autoHideWhenPaused: Bool = false
     @AppStorage("enableGlobalHotkeys") var enableGlobalHotkeys: Bool = true
@@ -272,13 +329,18 @@ final class AppSettings: ObservableObject {
         // Migrate legacy API key from UserDefaults (v1.0.0) into owner-only (0600) credentials file
         let defaults = UserDefaults.standard
         if let legacyKey = defaults.string(forKey: "apiKey"), !legacyKey.isEmpty {
-            _ = CredentialsStore.saveAPIKey(legacyKey)
-            defaults.removeObject(forKey: "apiKey")
-            self.lastSavedAPIKey = legacyKey
+            if CredentialsStore.saveAPIKey(legacyKey) {
+                defaults.removeObject(forKey: "apiKey")
+                self.lastSavedAPIKey = legacyKey
+            }
             self.apiKey = legacyKey
         } else if let storedKey = CredentialsStore.loadAPIKey() {
             self.lastSavedAPIKey = storedKey
             self.apiKey = storedKey
+        }
+        if let storedMut = CredentialsStore.loadAppleMusicMediaUserToken() {
+            self.lastSavedAppleMusicToken = storedMut
+            self.appleMusicMediaUserToken = storedMut
         }
     }
 

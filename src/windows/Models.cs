@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 
 namespace AppleMusicLyricsTranslator;
 
@@ -33,7 +35,9 @@ public static class SongLanguageExtensions
 
 public enum LyricsSource
 {
+    AppleMusic,
     NetEase,
+    QQMusic,
     Lrclib,
     Manual
 }
@@ -42,7 +46,9 @@ public static class LyricsSourceExtensions
 {
     public static string ToDisplayName(this LyricsSource source) => source switch
     {
+        LyricsSource.AppleMusic => "Apple Music",
         LyricsSource.NetEase => "网易云音乐",
+        LyricsSource.QQMusic => "QQ 音乐",
         LyricsSource.Lrclib => "LRCLIB",
         LyricsSource.Manual => "手动导入",
         _ => "未知"
@@ -111,6 +117,7 @@ public enum TranslationLanguageScope
 public enum PreferredLyricsSource
 {
     NetEaseFirst,
+    QQMusicFirst,
     LrclibFirst
 }
 
@@ -140,11 +147,33 @@ public sealed record TrackInfo(
     public static TrackInfo Idle => new("", "", "", 0, 0, false, false, "", "");
 }
 
+public sealed class LyricWord
+{
+    public double Start { get; set; }
+    public double Duration { get; set; }
+    public string Text { get; set; } = "";
+
+    public LyricWord Clone() => new()
+    {
+        Start = Start,
+        Duration = Duration,
+        Text = Text
+    };
+}
+
+/// <summary>
+/// Represents an instrumental intro (AfterLineIndex == -1) or mid-song interlude
+/// rendered as an Apple Music-style 3-dot progress indicator.
+/// </summary>
+public sealed record LyricInterlude(int AfterLineIndex, double StartTime, double EndTime);
+
 public sealed class LyricLine
 {
     public int Id { get; set; }
     public double Time { get; set; }
+    public double? LineDuration { get; set; }
     public string Original { get; set; } = "";
+    public List<LyricWord>? Words { get; set; }
     public string? Kana { get; set; }
     public string? Romaji { get; set; }
     public string? Translation { get; set; }
@@ -153,7 +182,9 @@ public sealed class LyricLine
     {
         Id = Id,
         Time = Time,
+        LineDuration = LineDuration,
         Original = Original,
+        Words = Words?.Select(w => w.Clone()).ToList(),
         Kana = Kana,
         Romaji = Romaji,
         Translation = Translation
@@ -177,6 +208,7 @@ public sealed class TrackPreferences
     public string? ManualRawLyrics { get; set; }
     public string? ManualTranslatedLyrics { get; set; }
     public string? ManualRomajiLyrics { get; set; }
+    public string? ManualYrcLyrics { get; set; }
     public LyricsSource? ManualSource { get; set; }
 }
 
@@ -194,6 +226,7 @@ public sealed class AppSettings : INotifyPropertyChanged
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         WriteIndented = true,
+        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
         Converters = { new JsonStringEnumConverter() }
     };
 
@@ -203,6 +236,7 @@ public sealed class AppSettings : INotifyPropertyChanged
     private string _apiBaseUrl = LLMProviderPreset.Gemini.DefaultBaseUrl();
     private string _modelName = LLMProviderPreset.Gemini.DefaultModel();
     private string _apiKey = "";
+    private string _appleMusicMediaUserToken = "";
 
     private ReadingMode _readingMode = ReadingMode.Kana;
     private TranslationLanguageScope _translationScope = TranslationLanguageScope.AllForeign;
@@ -224,6 +258,9 @@ public sealed class AppSettings : INotifyPropertyChanged
     private double _windowHeight = 112.0;
 
     private bool _suppressSave;
+    private readonly object _saveLock = new();
+    private Timer? _debouncedSaveTimer;
+    private bool _hasPendingSave;
 
     public LLMProviderPreset ProviderPreset
     {
@@ -251,7 +288,20 @@ public sealed class AppSettings : INotifyPropertyChanged
         {
             if (_apiKey == value) return;
             _apiKey = value;
-            SaveCredentials();
+            if (!_suppressSave) SaveCredentials();
+            OnPropertyChanged();
+        }
+    }
+
+    [JsonIgnore]
+    public string AppleMusicMediaUserToken
+    {
+        get => _appleMusicMediaUserToken;
+        set
+        {
+            if (_appleMusicMediaUserToken == value) return;
+            _appleMusicMediaUserToken = value;
+            if (!_suppressSave) SaveCredentials();
             OnPropertyChanged();
         }
     }
@@ -337,25 +387,25 @@ public sealed class AppSettings : INotifyPropertyChanged
     public double WindowLeft
     {
         get => _windowLeft;
-        set => SetField(ref _windowLeft, value);
+        set => SetFieldDebounced(ref _windowLeft, value);
     }
 
     public double WindowTop
     {
         get => _windowTop;
-        set => SetField(ref _windowTop, value);
+        set => SetFieldDebounced(ref _windowTop, value);
     }
 
     public double WindowWidth
     {
         get => _windowWidth;
-        set => SetField(ref _windowWidth, Math.Clamp(value, 220.0, 1600.0));
+        set => SetFieldDebounced(ref _windowWidth, Math.Clamp(value, 220.0, 1600.0));
     }
 
     public double WindowHeight
     {
         get => _windowHeight;
-        set => SetField(ref _windowHeight, Math.Clamp(value, 72.0, 900.0));
+        set => SetFieldDebounced(ref _windowHeight, Math.Clamp(value, 72.0, 900.0));
     }
 
     public void ApplyPreset(LLMProviderPreset preset)
@@ -376,6 +426,41 @@ public sealed class AppSettings : INotifyPropertyChanged
         OnPropertyChanged(propertyName);
     }
 
+    private void SetFieldDebounced<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value)) return;
+        field = value;
+        if (!_suppressSave) ScheduleDebouncedSave();
+        OnPropertyChanged(propertyName);
+    }
+
+    private void ScheduleDebouncedSave()
+    {
+        lock (_saveLock)
+        {
+            _hasPendingSave = true;
+            if (_debouncedSaveTimer is null)
+            {
+                _debouncedSaveTimer = new Timer(_ => FlushPendingSave(), null, 400, Timeout.Infinite);
+            }
+            else
+            {
+                _debouncedSaveTimer.Change(400, Timeout.Infinite);
+            }
+        }
+    }
+
+    public void FlushPendingSave()
+    {
+        bool shouldSave;
+        lock (_saveLock)
+        {
+            shouldSave = _hasPendingSave;
+            _hasPendingSave = false;
+        }
+        if (shouldSave) Save();
+    }
+
     private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
     {
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
@@ -383,40 +468,70 @@ public sealed class AppSettings : INotifyPropertyChanged
 
     public void Save()
     {
-        try
+        lock (_saveLock)
         {
-            Directory.CreateDirectory(AppDataDir);
-            var json = JsonSerializer.Serialize(this, JsonOpts);
-            File.WriteAllText(SettingsPath, json);
-        }
-        catch
-        {
-            // Ignore disk write failures
+            _hasPendingSave = false;
+            try
+            {
+                Directory.CreateDirectory(AppDataDir);
+                var json = JsonSerializer.Serialize(this, JsonOpts);
+                WriteFileAtomically(SettingsPath, json);
+            }
+            catch
+            {
+                // Ignore disk write failures
+            }
         }
     }
 
     private sealed class CredentialsFile
     {
         public string ApiKey { get; set; } = "";
+        public string AppleMusicMediaUserToken { get; set; } = "";
     }
 
     private void SaveCredentials()
     {
+        lock (_saveLock)
+        {
+            try
+            {
+                Directory.CreateDirectory(AppDataDir);
+                var trimmedKey = _apiKey.Trim();
+                var trimmedMut = _appleMusicMediaUserToken.Trim();
+                if (string.IsNullOrEmpty(trimmedKey) && string.IsNullOrEmpty(trimmedMut))
+                {
+                    if (File.Exists(CredentialsPath)) File.Delete(CredentialsPath);
+                    return;
+                }
+                var json = JsonSerializer.Serialize(new CredentialsFile
+                {
+                    ApiKey = trimmedKey,
+                    AppleMusicMediaUserToken = trimmedMut
+                }, JsonOpts);
+                WriteFileAtomically(CredentialsPath, json);
+            }
+            catch
+            {
+                // Ignore disk write failures
+            }
+        }
+    }
+
+    private static void WriteFileAtomically(string path, string content)
+    {
+        var tmpPath = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            Directory.CreateDirectory(AppDataDir);
-            var trimmed = _apiKey.Trim();
-            if (string.IsNullOrEmpty(trimmed))
-            {
-                if (File.Exists(CredentialsPath)) File.Delete(CredentialsPath);
-                return;
-            }
-            var json = JsonSerializer.Serialize(new CredentialsFile { ApiKey = trimmed }, JsonOpts);
-            File.WriteAllText(CredentialsPath, json);
+            File.WriteAllText(tmpPath, content);
+            File.Move(tmpPath, path, overwrite: true);
         }
-        catch
+        finally
         {
-            // Ignore disk write failures
+            if (File.Exists(tmpPath))
+            {
+                try { File.Delete(tmpPath); } catch { }
+            }
         }
     }
 
@@ -442,6 +557,7 @@ public sealed class AppSettings : INotifyPropertyChanged
                 if (cred is not null)
                 {
                     settings._apiKey = cred.ApiKey ?? "";
+                    settings._appleMusicMediaUserToken = cred.AppleMusicMediaUserToken ?? "";
                 }
             }
         }

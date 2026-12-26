@@ -10,19 +10,19 @@
 前往 [Releases](../../releases) 下载最新版本压缩包：
 
 ### macOS
-1. 下载 `AppleMusicLyricsTranslator-macOS-v1.3.0.zip` 解压，将 `AppleMusicLyricsTranslator.app` 拖入「应用程序」并打开。
+1. 下载 `AppleMusicLyricsTranslator-macOS-v1.4.0.zip` 解压，将 `AppleMusicLyricsTranslator.app` 拖入「应用程序」并打开。
 2. 如遇未公证提示，右键应用选择「打开」，或在 `系统设置 → 隐私与安全性` 中允许运行。
 3. 首次读取播放信息时，同意系统弹出的自动化权限请求即可。
 
 ### Windows
-1. 下载 `AppleMusicLyricsTranslator-Windows-x64-v1.3.0.zip` 解压，直接运行独立单文件 `AppleMusicLyricsTranslator.exe`，无需安装 .NET 运行时。
+1. 下载 `AppleMusicLyricsTranslator-Windows-x64-v1.4.0.zip` 解压，直接运行独立单文件 `AppleMusicLyricsTranslator.exe`，无需安装 .NET 运行时。
 2. 右键右下角托盘图标打开设置，按需配置翻译模型 API。
 
 ## 核心特性
 
-- **多源歌词检索**：支持网易云音乐与 LRCLIB 自动匹配、手动搜词及粘贴 LRC；优先使用网易云自带中文译文与罗马音，并按歌曲记住自定义歌词与时间轴偏移。
-- **多语种 AI 翻译与注音**：自动识别日、英、韩、法等外语歌词并翻译为简体中文，日语支持假名与罗马音；支持 Gemini、DeepSeek、OpenAI 兼容接口及本地 Ollama，优先翻译当前进度分块并本地缓存。
-- **Apple Music 风格悬浮窗**：预渲染封面环境光背景、高刷平滑滚动与景深模糊；左侧随窗口尺寸自适应展示封面、播放控制、歌曲信息与可拖拽进度条，支持点击歌词跳转、自由缩放、鼠标穿透与全局快捷键。
+- **多源歌词与逐字流光**：支持 Apple Music 官方 TTML、AMLL 社区逐字库、网易云音乐、QQ 音乐与 LRCLIB 多源匹配，支持手动搜词、粘贴 LRC、快捷键微调时间轴与导出校准后的双语 LRC 文件。
+- **流式 AI 翻译与注音**：自动识别日、英、韩、法等外语歌词并逐句流式翻译为简体中文，日语支持本地离线假名与罗马音；支持 Gemini、DeepSeek、OpenAI 兼容接口及本地 Ollama，支持下一首静默预拉取与多级本地缓存。
+- **Apple Music 风格悬浮窗**：适配 ProMotion 120Hz 高刷平滑滚动、逐字柔和流光与前奏长间奏三点呼吸提示，内置预渲染封面环境光背景、景深模糊、竖版自适应、纯封面模式与顶部菜单栏实时迷你歌词；支持点击跳转、自由缩放、鼠标穿透与全局快捷键。
 
 ## 本地编译
 

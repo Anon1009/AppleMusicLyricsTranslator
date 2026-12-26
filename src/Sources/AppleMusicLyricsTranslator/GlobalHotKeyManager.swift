@@ -8,6 +8,9 @@ final class GlobalHotKeyManager {
     private static let signature: OSType = 0x414D4C54 // 'AMLT'
     private static let toggleWindowID: UInt32 = 1
     private static let toggleClickThroughID: UInt32 = 2
+    private static let offsetEarlierID: UInt32 = 3
+    private static let offsetLaterID: UInt32 = 4
+    private static let offsetResetID: UInt32 = 5
 
     private var eventHandlerRef: EventHandlerRef?
     private var hotKeyRefs: [EventHotKeyRef] = []
@@ -15,6 +18,8 @@ final class GlobalHotKeyManager {
 
     var onToggleFloatingWindow: (() -> Void)?
     var onToggleClickThrough: (() -> Void)?
+    var onAdjustOffset: ((TimeInterval) -> Void)?
+    var onResetOffset: (() -> Void)?
 
     private init() {}
 
@@ -54,11 +59,19 @@ final class GlobalHotKeyManager {
 
                 let id = hotKeyID.id
                 Task { @MainActor in
+                    let manager = GlobalHotKeyManager.shared
+                    guard manager.isRegistered else { return }
                     switch id {
                     case GlobalHotKeyManager.toggleWindowID:
-                        GlobalHotKeyManager.shared.onToggleFloatingWindow?()
+                        manager.onToggleFloatingWindow?()
                     case GlobalHotKeyManager.toggleClickThroughID:
-                        GlobalHotKeyManager.shared.onToggleClickThrough?()
+                        manager.onToggleClickThrough?()
+                    case GlobalHotKeyManager.offsetEarlierID:
+                        manager.onAdjustOffset?(-0.2)
+                    case GlobalHotKeyManager.offsetLaterID:
+                        manager.onAdjustOffset?(0.2)
+                    case GlobalHotKeyManager.offsetResetID:
+                        manager.onResetOffset?()
                     default:
                         break
                     }
@@ -76,6 +89,11 @@ final class GlobalHotKeyManager {
         let modifiers = UInt32(cmdKey | shiftKey)
         registerOne(keyCode: UInt32(kVK_ANSI_L), modifiers: modifiers, id: Self.toggleWindowID)
         registerOne(keyCode: UInt32(kVK_ANSI_K), modifiers: modifiers, id: Self.toggleClickThroughID)
+
+        let offsetModifiers = UInt32(controlKey | optionKey)
+        registerOne(keyCode: UInt32(kVK_ANSI_LeftBracket), modifiers: offsetModifiers, id: Self.offsetEarlierID)
+        registerOne(keyCode: UInt32(kVK_ANSI_RightBracket), modifiers: offsetModifiers, id: Self.offsetLaterID)
+        registerOne(keyCode: UInt32(kVK_ANSI_0), modifiers: offsetModifiers, id: Self.offsetResetID)
         isRegistered = true
     }
 

@@ -33,14 +33,22 @@ public sealed class MediaMonitor : IDisposable
     private string _loadedArtworkKey = "";
     private CancellationTokenSource? _artworkCts;
     private bool _isRefreshing;
+    private bool _refreshRequested;
+    private bool _disposed;
+    private string _lastSmtcTrackKey = "";
+    private double _lastSmtcRawPosition = -1;
+    private DateTimeOffset _lastSmtcUpdatedUtc = DateTimeOffset.MinValue;
 
+    public Dispatcher Dispatcher => _dispatcher;
     public TrackInfo CurrentTrack { get; private set; } = TrackInfo.Idle;
     public double InterpolatedPosition { get; private set; }
     public BitmapImage? ArtworkImage { get; private set; }
 
+    public readonly record struct PreparedArtwork(BitmapImage? Display, BitmapSource? Ambient, double Luminance);
+
     public event Action<TrackInfo>? TrackUpdated;
     public event Action<double>? PositionUpdated;
-    public event Action<BitmapImage?>? ArtworkUpdated;
+    public event Action<PreparedArtwork>? ArtworkUpdated;
 
     public MediaMonitor(Dispatcher dispatcher)
     {
@@ -113,24 +121,34 @@ public sealed class MediaMonitor : IDisposable
 
         // Optimistic zero-latency UI update + freeze/resume local position immediately
         bool nextPlaying = !CurrentTrack.IsPlaying;
+        double livePos = GetLivePosition();
         _optimisticPlayState = nextPlaying;
         _optimisticPlayUntil = DateTimeOffset.UtcNow.AddMilliseconds(900);
-        _lastSyncedPosition = InterpolatedPosition;
+        _lastSyncedPosition = livePos;
         _lastSyncUtc = DateTimeOffset.UtcNow;
+        InterpolatedPosition = livePos;
         if (!_hasValidSmtcTimeline)
         {
             if (nextPlaying)
             {
-                _fallbackOffsetSeconds = InterpolatedPosition;
+                _fallbackOffsetSeconds = livePos;
                 _fallbackStopwatch.Restart();
             }
             else
             {
-                _fallbackOffsetSeconds = InterpolatedPosition;
+                _fallbackOffsetSeconds = livePos;
                 _fallbackStopwatch.Reset();
             }
         }
-        CurrentTrack = CurrentTrack with { IsPlaying = nextPlaying, Position = InterpolatedPosition };
+        if (nextPlaying && !_interpTimer.IsEnabled)
+        {
+            _interpTimer.Start();
+        }
+        else if (!nextPlaying && _interpTimer.IsEnabled)
+        {
+            _interpTimer.Stop();
+        }
+        CurrentTrack = CurrentTrack with { IsPlaying = nextPlaying, Position = livePos };
         TrackUpdated?.Invoke(CurrentTrack);
 
         try
@@ -169,17 +187,24 @@ public sealed class MediaMonitor : IDisposable
 
     private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, object args)
     {
+        if (_disposed) return;
         _ = _dispatcher.InvokeAsync(async () => await RefreshAsync());
     }
 
     private void OnSessionPropertyChanged(GlobalSystemMediaTransportControlsSession sender, object args)
     {
+        if (_disposed) return;
         _ = _dispatcher.InvokeAsync(async () => await RefreshAsync());
     }
 
     public async Task RefreshAsync()
     {
-        if (_isRefreshing || _sessionManager is null) return;
+        if (_disposed || _sessionManager is null) return;
+        if (_isRefreshing)
+        {
+            _refreshRequested = true;
+            return;
+        }
         _isRefreshing = true;
 
         try
@@ -189,11 +214,12 @@ public sealed class MediaMonitor : IDisposable
 
             if (session is null)
             {
-                ApplyTrackUpdate(TrackInfo.Idle, null, false);
+                ApplyTrackUpdate(TrackInfo.Idle, null, false, -1, DateTimeOffset.MinValue);
                 return;
             }
 
             var mediaProps = await session.TryGetMediaPropertiesAsync();
+            if (_disposed) return;
             var playback = session.GetPlaybackInfo();
             var timeline = session.GetTimelineProperties();
 
@@ -212,10 +238,13 @@ public sealed class MediaMonitor : IDisposable
                                    timeline.EndTime > TimeSpan.Zero &&
                                    (timeline.Position > TimeSpan.Zero || timeline.LastUpdatedTime > DateTimeOffset.MinValue.AddDays(1));
 
+            double rawTimelinePos = smtcHasTimeline && timeline is not null ? timeline.Position.TotalSeconds : -1;
+            DateTimeOffset timelineUpdatedUtc = smtcHasTimeline && timeline is not null ? timeline.LastUpdatedTime : DateTimeOffset.MinValue;
+
             double position = 0;
             if (smtcHasTimeline && timeline is not null)
             {
-                double basePos = timeline.Position.TotalSeconds;
+                double basePos = rawTimelinePos;
                 if (isPlaying && timeline.LastUpdatedTime > DateTimeOffset.MinValue.AddDays(1))
                 {
                     var age = (DateTimeOffset.UtcNow - timeline.LastUpdatedTime).TotalSeconds;
@@ -239,7 +268,7 @@ public sealed class MediaMonitor : IDisposable
                 SourceAppId: sourceId
             );
 
-            ApplyTrackUpdate(info, mediaProps?.Thumbnail, smtcHasTimeline);
+            ApplyTrackUpdate(info, mediaProps?.Thumbnail, smtcHasTimeline, rawTimelinePos, timelineUpdatedUtc);
         }
         catch
         {
@@ -248,13 +277,20 @@ public sealed class MediaMonitor : IDisposable
         finally
         {
             _isRefreshing = false;
+            if (_refreshRequested && !_disposed)
+            {
+                _refreshRequested = false;
+                _ = _dispatcher.InvokeAsync(async () => await RefreshAsync());
+            }
         }
     }
 
     private void ApplyTrackUpdate(
         TrackInfo track,
         Windows.Storage.Streams.IRandomAccessStreamReference? thumbnail,
-        bool smtcHasTimeline)
+        bool smtcHasTimeline,
+        double rawTimelinePos,
+        DateTimeOffset timelineUpdatedUtc)
     {
         if (_optimisticPlayState.HasValue)
         {
@@ -270,11 +306,92 @@ public sealed class MediaMonitor : IDisposable
 
         bool trackChanged = track.TrackKey != CurrentTrack.TrackKey || track.SourceAppId != CurrentTrack.SourceAppId;
         bool stateChanged = track.IsPlaying != CurrentTrack.IsPlaying || track.IsRunning != CurrentTrack.IsRunning;
+        bool metadataChanged = track.Name != CurrentTrack.Name
+            || track.Artist != CurrentTrack.Artist
+            || track.Album != CurrentTrack.Album
+            || Math.Abs(track.Duration - CurrentTrack.Duration) > 0.5
+            || track.PlayerName != CurrentTrack.PlayerName;
 
-        if (trackChanged || stateChanged || track != CurrentTrack)
+        bool hadValidSmtcTimeline = _hasValidSmtcTimeline;
+        _hasValidSmtcTimeline = smtcHasTimeline;
+        bool positionChanged = false;
+
+        if (trackChanged)
         {
-            CurrentTrack = track;
-            TrackUpdated?.Invoke(track);
+            _lastSmtcTrackKey = track.TrackKey;
+            _lastSmtcRawPosition = smtcHasTimeline ? rawTimelinePos : -1;
+            _lastSmtcUpdatedUtc = smtcHasTimeline ? timelineUpdatedUtc : DateTimeOffset.MinValue;
+
+            _fallbackOffsetSeconds = track.Position;
+            if (track.IsPlaying) _fallbackStopwatch.Restart();
+            else _fallbackStopwatch.Reset();
+
+            _lastSyncedPosition = track.Position;
+            _lastSyncUtc = DateTimeOffset.UtcNow;
+            InterpolatedPosition = track.Position;
+            positionChanged = true;
+        }
+        else if (smtcHasTimeline)
+        {
+            double liveBeforePause = CurrentTrack.IsPlaying ? GetLivePosition() : InterpolatedPosition;
+            bool isSameSmtcTrack = _lastSmtcTrackKey == track.TrackKey && _lastSmtcRawPosition >= 0;
+            bool staleSmtcOnPause = !track.IsPlaying
+                && isSameSmtcTrack
+                && Math.Abs(rawTimelinePos - _lastSmtcRawPosition) < 0.05
+                && timelineUpdatedUtc == _lastSmtcUpdatedUtc
+                && liveBeforePause - track.Position > 1.0;
+            bool bogusZeroOnPause = !track.IsPlaying
+                && track.Position < 0.05
+                && liveBeforePause > 2.0;
+
+            if (staleSmtcOnPause || bogusZeroOnPause)
+            {
+                // Preserve accurate frozen position on pause instead of snapping back to 0:00 or stale SMTC timestamp
+                _lastSyncedPosition = liveBeforePause;
+                _lastSyncUtc = DateTimeOffset.UtcNow;
+                if (Math.Abs(InterpolatedPosition - liveBeforePause) > 0.01)
+                {
+                    InterpolatedPosition = liveBeforePause;
+                    positionChanged = true;
+                }
+                track = track with { Position = liveBeforePause };
+            }
+            else
+            {
+                _lastSmtcTrackKey = track.TrackKey;
+                _lastSmtcRawPosition = rawTimelinePos;
+                _lastSmtcUpdatedUtc = timelineUpdatedUtc;
+
+                double drift = Math.Abs(track.Position - InterpolatedPosition);
+                if ((!track.IsPlaying && drift > 0.05) || drift > 0.45)
+                {
+                    _lastSyncedPosition = track.Position;
+                    _lastSyncUtc = DateTimeOffset.UtcNow;
+                    InterpolatedPosition = track.Position;
+                    positionChanged = true;
+                }
+            }
+        }
+        else
+        {
+            // Fallback stopwatch for players (e.g. older Windows Apple Music builds) whose SMTC timeline stays at 0
+            if (hadValidSmtcTimeline)
+            {
+                _fallbackOffsetSeconds = InterpolatedPosition;
+                _fallbackStopwatch.Reset();
+            }
+            if (track.IsPlaying && !_fallbackStopwatch.IsRunning)
+            {
+                _fallbackStopwatch.Start();
+            }
+            else if (!track.IsPlaying && _fallbackStopwatch.IsRunning)
+            {
+                _fallbackOffsetSeconds += _fallbackStopwatch.Elapsed.TotalSeconds;
+                _fallbackStopwatch.Reset();
+                InterpolatedPosition = _fallbackOffsetSeconds;
+                positionChanged = true;
+            }
+            track = track with { Position = InterpolatedPosition };
         }
 
         // Dynamic polling interval & stop 10Hz interpolation timer when paused/idle to save CPU/battery
@@ -291,42 +408,15 @@ public sealed class MediaMonitor : IDisposable
             _interpTimer.Stop();
         }
 
-        _hasValidSmtcTimeline = smtcHasTimeline;
-
-        if (trackChanged)
+        CurrentTrack = track;
+        if (trackChanged || stateChanged || metadataChanged)
         {
-            _fallbackOffsetSeconds = track.Position;
-            if (track.IsPlaying) _fallbackStopwatch.Restart();
-            else _fallbackStopwatch.Reset();
+            TrackUpdated?.Invoke(track);
+        }
 
-            _lastSyncedPosition = track.Position;
-            _lastSyncUtc = DateTimeOffset.UtcNow;
-            InterpolatedPosition = track.Position;
+        if (positionChanged)
+        {
             PositionUpdated?.Invoke(InterpolatedPosition);
-        }
-        else if (smtcHasTimeline)
-        {
-            double drift = Math.Abs(track.Position - InterpolatedPosition);
-            if (!track.IsPlaying || drift > 0.45)
-            {
-                _lastSyncedPosition = track.Position;
-                _lastSyncUtc = DateTimeOffset.UtcNow;
-                InterpolatedPosition = track.Position;
-                PositionUpdated?.Invoke(InterpolatedPosition);
-            }
-        }
-        else
-        {
-            // Fallback stopwatch for players (e.g. older Windows Apple Music builds) whose SMTC timeline stays at 0
-            if (track.IsPlaying && !_fallbackStopwatch.IsRunning)
-            {
-                _fallbackStopwatch.Start();
-            }
-            else if (!track.IsPlaying && _fallbackStopwatch.IsRunning)
-            {
-                _fallbackOffsetSeconds += _fallbackStopwatch.Elapsed.TotalSeconds;
-                _fallbackStopwatch.Reset();
-            }
         }
 
         if (trackChanged || (_loadedArtworkKey != track.TrackKey && !track.IsEmpty))
@@ -334,9 +424,9 @@ public sealed class MediaMonitor : IDisposable
             if (track.IsEmpty)
             {
                 _loadedArtworkKey = "";
-                _artworkCts?.Cancel();
+                CancelAndDisposeArtworkCts();
                 ArtworkImage = null;
-                ArtworkUpdated?.Invoke(null);
+                ArtworkUpdated?.Invoke(new PreparedArtwork(null, null, 0.25));
             }
             else
             {
@@ -346,9 +436,12 @@ public sealed class MediaMonitor : IDisposable
         }
     }
 
-    private void TickInterpolation()
+    public double GetLivePosition()
     {
-        if (!CurrentTrack.IsPlaying || CurrentTrack.IsEmpty) return;
+        if (!CurrentTrack.IsPlaying || CurrentTrack.IsEmpty)
+        {
+            return InterpolatedPosition;
+        }
 
         double candidate;
         if (_hasValidSmtcTimeline)
@@ -366,15 +459,35 @@ public sealed class MediaMonitor : IDisposable
             candidate = Math.Min(candidate, CurrentTrack.Duration);
         }
 
+        return Math.Max(0, candidate);
+    }
+
+    private void TickInterpolation()
+    {
+        if (!CurrentTrack.IsPlaying || CurrentTrack.IsEmpty) return;
+
+        double candidate = GetLivePosition();
         InterpolatedPosition = candidate;
         PositionUpdated?.Invoke(candidate);
     }
 
+    private void CancelAndDisposeArtworkCts()
+    {
+        var prev = _artworkCts;
+        _artworkCts = null;
+        if (prev is not null)
+        {
+            try { prev.Cancel(); } catch { }
+            prev.Dispose();
+        }
+    }
+
     private async Task LoadArtworkAsync(TrackInfo track, Windows.Storage.Streams.IRandomAccessStreamReference? thumbnail)
     {
-        _artworkCts?.Cancel();
+        CancelAndDisposeArtworkCts();
         var cts = new CancellationTokenSource();
         _artworkCts = cts;
+        var token = cts.Token;
         var targetKey = track.TrackKey;
 
         try
@@ -387,7 +500,7 @@ public sealed class MediaMonitor : IDisposable
                     using var stream = await thumbnail.OpenReadAsync();
                     using var netStream = stream.AsStreamForRead();
                     using var ms = new MemoryStream();
-                    await netStream.CopyToAsync(ms, cts.Token);
+                    await netStream.CopyToAsync(ms, token);
                     if (ms.Length > 0) bytes = ms.ToArray();
                 }
                 catch
@@ -398,22 +511,31 @@ public sealed class MediaMonitor : IDisposable
 
             if (bytes is null || bytes.Length == 0)
             {
-                bytes = await LyricsFetcher.FetchFallbackArtworkAsync(track, cts.Token);
+                bytes = await LyricsFetcher.FetchFallbackArtworkAsync(track, token);
             }
 
-            if (cts.IsCancellationRequested || _loadedArtworkKey != targetKey) return;
+            if (token.IsCancellationRequested || _disposed || _loadedArtworkKey != targetKey) return;
 
-            BitmapImage? bitmap = null;
+            PreparedArtwork prepared = new(null, null, 0.25);
             if (bytes is not null && bytes.Length > 0)
             {
-                bitmap = CreateFrozenBitmap(bytes);
+                var rawBytes = bytes;
+                prepared = await Task.Run(() =>
+                {
+                    var bmp = CreateFrozenBitmap(rawBytes);
+                    if (bmp is null) return new PreparedArtwork(null, null, 0.25);
+                    var amb = FloatingLyricsWindow.PrepareAmbientArtwork(bmp);
+                    return new PreparedArtwork(bmp, amb.Ambient, amb.Luminance);
+                }, token);
             }
+
+            if (token.IsCancellationRequested || _disposed) return;
 
             await _dispatcher.InvokeAsync(() =>
             {
-                if (cts.IsCancellationRequested || _loadedArtworkKey != targetKey) return;
-                ArtworkImage = bitmap;
-                ArtworkUpdated?.Invoke(bitmap);
+                if (token.IsCancellationRequested || _disposed || _loadedArtworkKey != targetKey) return;
+                ArtworkImage = prepared.Display;
+                ArtworkUpdated?.Invoke(prepared);
             });
         }
         catch
@@ -550,14 +672,19 @@ public sealed class MediaMonitor : IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
         _interpTimer.Stop();
         _pollTimer.Stop();
-        _artworkCts?.Cancel();
+        CancelAndDisposeArtworkCts();
         AttachSessionEvents(null);
         if (_sessionManager is not null)
         {
-            _sessionManager.SessionsChanged -= OnSessionsChanged;
-            _sessionManager.CurrentSessionChanged -= OnSessionsChanged;
+            try
+            {
+                _sessionManager.SessionsChanged -= OnSessionsChanged;
+                _sessionManager.CurrentSessionChanged -= OnSessionsChanged;
+            }
+            catch { }
         }
     }
 }

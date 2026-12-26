@@ -27,89 +27,316 @@ enum TranslationError: LocalizedError {
 actor LyricsCache {
     static let shared = LyricsCache()
 
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+    private static let maxMemLyricsCount = 32
+    private static let maxMemFetchedCount = 64
+    private static let maxMemPrefsCount = 64
+    private static let fetchedCacheTTL: TimeInterval = 7 * 24 * 3600
+    private static let maxDiskFetchedFiles = 300
+    private static let maxDiskFetchedBytes: Int64 = 25 * 1024 * 1024
+    private static let maxDiskLyricsFiles = 500
+    private static let maxDiskLyricsBytes: Int64 = 30 * 1024 * 1024
+    private static let diskPruneInterval: TimeInterval = 24 * 3600
+
+    private struct CachedFetchedEntry: Codable {
+        let fetched: FetchedLyrics
+        let savedAt: Date
+    }
+
     private let cacheDir: URL
+    private let fetchedDir: URL
     private let prefsDir: URL
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    private var memLyrics: [String: CachedTrackLyrics] = [:]
+    private var memLyricsOrder: [String] = []
+    private var memFetched: [String: CachedFetchedEntry] = [:]
+    private var memFetchedOrder: [String] = []
+    private var memPrefs: [String: TrackPreferences] = [:]
+    private var memPrefsOrder: [String] = []
+    private var lastPruneDate: Date = .distantPast
+    private var writesSincePrune: Int = 0
 
     init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let rootDir = appSupport.appendingPathComponent("AppleMusicLyricsTranslator", isDirectory: true)
         self.cacheDir = rootDir.appendingPathComponent("cache", isDirectory: true)
+        self.fetchedDir = rootDir.appendingPathComponent("fetched", isDirectory: true)
         self.prefsDir = rootDir.appendingPathComponent("prefs", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: fetchedDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: prefsDir, withIntermediateDirectories: true)
     }
 
     func hashText(_ text: String) -> String {
         let digest = SHA256.hash(data: Data(text.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(64)
+        for byte in digest {
+            bytes.append(Self.hexDigits[Int(byte >> 4)])
+            bytes.append(Self.hexDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
-    private func fileURL(trackKey: String, rawHash: String) -> URL {
-        let key = hashText("\(trackKey)|\(rawHash)")
-        return cacheDir.appendingPathComponent("\(key).json")
+    private func cacheKey(trackKey: String, rawHash: String) -> String {
+        hashText("\(trackKey)|\(rawHash)")
     }
 
-    private func prefsURL(trackKey: String) -> URL {
-        let key = hashText(trackKey)
-        return prefsDir.appendingPathComponent("\(key).json")
+    private func fileURL(forKey key: String) -> URL {
+        cacheDir.appendingPathComponent("\(key).json")
+    }
+
+    private func prefsURL(forKey key: String) -> URL {
+        prefsDir.appendingPathComponent("\(key).json")
+    }
+
+    private func rememberLyrics(_ entry: CachedTrackLyrics, forKey key: String) {
+        if memLyrics[key] != nil {
+            memLyricsOrder.removeAll { $0 == key }
+        } else if memLyricsOrder.count >= Self.maxMemLyricsCount {
+            let evicted = memLyricsOrder.removeFirst()
+            memLyrics.removeValue(forKey: evicted)
+        }
+        memLyricsOrder.append(key)
+        memLyrics[key] = entry
+    }
+
+    private func rememberPrefs(_ prefs: TrackPreferences, forKey key: String) {
+        if memPrefs[key] != nil {
+            memPrefsOrder.removeAll { $0 == key }
+        } else if memPrefsOrder.count >= Self.maxMemPrefsCount {
+            let evicted = memPrefsOrder.removeFirst()
+            memPrefs.removeValue(forKey: evicted)
+        }
+        memPrefsOrder.append(key)
+        memPrefs[key] = prefs
     }
 
     func load(trackKey: String, rawHash: String) -> CachedTrackLyrics? {
-        let url = fileURL(trackKey: trackKey, rawHash: rawHash)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(CachedTrackLyrics.self, from: data)
+        let key = cacheKey(trackKey: trackKey, rawHash: rawHash)
+        if let hit = memLyrics[key] {
+            rememberLyrics(hit, forKey: key)
+            return hit
+        }
+        let url = fileURL(forKey: key)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? decoder.decode(CachedTrackLyrics.self, from: data) else {
+            return nil
+        }
+        rememberLyrics(decoded, forKey: key)
+        return decoded
     }
 
     func save(_ entry: CachedTrackLyrics) {
-        let url = fileURL(trackKey: entry.trackKey, rawHash: entry.rawLyricsHash)
-        if let data = try? JSONEncoder().encode(entry) {
+        let key = cacheKey(trackKey: entry.trackKey, rawHash: entry.rawLyricsHash)
+        rememberLyrics(entry, forKey: key)
+        let url = fileURL(forKey: key)
+        if let data = try? encoder.encode(entry) {
             try? data.write(to: url, options: .atomic)
+            writesSincePrune += 1
+            pruneDiskCachesIfNeeded()
         }
     }
 
     func loadTrackPreferences(trackKey: String) -> TrackPreferences {
-        let url = prefsURL(trackKey: trackKey)
-        guard let data = try? Data(contentsOf: url),
-              let prefs = try? JSONDecoder().decode(TrackPreferences.self, from: data) else {
-            return TrackPreferences()
+        let key = hashText(trackKey)
+        if let hit = memPrefs[key] {
+            rememberPrefs(hit, forKey: key)
+            return hit
         }
+        let url = prefsURL(forKey: key)
+        guard let data = try? Data(contentsOf: url),
+              let prefs = try? decoder.decode(TrackPreferences.self, from: data) else {
+            let empty = TrackPreferences()
+            rememberPrefs(empty, forKey: key)
+            return empty
+        }
+        rememberPrefs(prefs, forKey: key)
         return prefs
     }
 
     func saveTrackPreferences(_ prefs: TrackPreferences, trackKey: String) {
-        let url = prefsURL(trackKey: trackKey)
+        let key = hashText(trackKey)
+        rememberPrefs(prefs, forKey: key)
+        let url = prefsURL(forKey: key)
         let isEmpty = prefs.timeOffset == 0.0 && prefs.manualRawLyrics == nil
         if isEmpty {
             try? FileManager.default.removeItem(at: url)
             return
         }
-        if let data = try? JSONEncoder().encode(prefs) {
+        if let data = try? encoder.encode(prefs) {
             try? data.write(to: url, options: .atomic)
         }
     }
 
-    func clearAll() {
-        guard let files = try? FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil) else {
+    private func fetchedURL(forKey key: String) -> URL {
+        fetchedDir.appendingPathComponent("\(key).json")
+    }
+
+    private func rememberFetched(_ entry: CachedFetchedEntry, forKey key: String) {
+        if memFetched[key] != nil {
+            memFetchedOrder.removeAll { $0 == key }
+        } else if memFetchedOrder.count >= Self.maxMemFetchedCount {
+            let evicted = memFetchedOrder.removeFirst()
+            memFetched.removeValue(forKey: evicted)
+        }
+        memFetchedOrder.append(key)
+        memFetched[key] = entry
+    }
+
+    private func fetchedCacheKey(trackKey: String, preferredSource: PreferredLyricsSource, hasAppleMusicToken: Bool) -> String {
+        hashText("v2|\(trackKey)|\(preferredSource.rawValue)|am:\(hasAppleMusicToken ? 1 : 0)")
+    }
+
+    func loadFetched(trackKey: String, preferredSource: PreferredLyricsSource, hasAppleMusicToken: Bool) -> FetchedLyrics? {
+        let key = fetchedCacheKey(trackKey: trackKey, preferredSource: preferredSource, hasAppleMusicToken: hasAppleMusicToken)
+        let now = Date()
+        if let hit = memFetched[key] {
+            if now.timeIntervalSince(hit.savedAt) <= Self.fetchedCacheTTL {
+                rememberFetched(hit, forKey: key)
+                return hit.fetched
+            }
+            memFetched.removeValue(forKey: key)
+            memFetchedOrder.removeAll { $0 == key }
+        }
+        let url = fetchedURL(forKey: key)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? decoder.decode(CachedFetchedEntry.self, from: data) else {
+            return nil
+        }
+        guard now.timeIntervalSince(decoded.savedAt) <= Self.fetchedCacheTTL else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        rememberFetched(decoded, forKey: key)
+        return decoded.fetched
+    }
+
+    func saveFetched(_ fetched: FetchedLyrics, trackKey: String, preferredSource: PreferredLyricsSource, hasAppleMusicToken: Bool) {
+        guard fetched.source != .manual, fetched.source != .embedded, !fetched.lines.isEmpty else { return }
+        let key = fetchedCacheKey(trackKey: trackKey, preferredSource: preferredSource, hasAppleMusicToken: hasAppleMusicToken)
+        let entry = CachedFetchedEntry(fetched: fetched, savedAt: Date())
+        rememberFetched(entry, forKey: key)
+        let url = fetchedURL(forKey: key)
+        if let data = try? encoder.encode(entry) {
+            try? data.write(to: url, options: .atomic)
+            writesSincePrune += 1
+            pruneDiskCachesIfNeeded()
+        }
+    }
+
+    /// Periodically evicts expired `fetched/` files and enforces file/byte caps on `fetched/` and `cache/`
+    /// (never touching `prefs/` or `credentials.json`).
+    private func pruneDiskCachesIfNeeded() {
+        let now = Date()
+        let dueByTime = now.timeIntervalSince(lastPruneDate) >= Self.diskPruneInterval
+        guard lastPruneDate == .distantPast || writesSincePrune >= 25 || dueByTime else { return }
+        lastPruneDate = now
+        writesSincePrune = 0
+
+        pruneDirectory(
+            fetchedDir,
+            maxAge: Self.fetchedCacheTTL,
+            maxFiles: Self.maxDiskFetchedFiles,
+            maxBytes: Self.maxDiskFetchedBytes,
+            now: now
+        )
+        pruneDirectory(
+            cacheDir,
+            maxAge: nil,
+            maxFiles: Self.maxDiskLyricsFiles,
+            maxBytes: Self.maxDiskLyricsBytes,
+            now: now
+        )
+    }
+
+    private func pruneDirectory(
+        _ dir: URL,
+        maxAge: TimeInterval?,
+        maxFiles: Int,
+        maxBytes: Int64,
+        now: Date
+    ) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
             return
         }
-        for file in files {
-            try? FileManager.default.removeItem(at: file)
+
+        struct FileEntry {
+            let url: URL
+            let mtime: Date
+            let size: Int64
+        }
+
+        var kept: [FileEntry] = []
+        kept.reserveCapacity(urls.count)
+        var totalBytes: Int64 = 0
+
+        for url in urls {
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let mtime = values?.contentModificationDate ?? .distantPast
+            let size = Int64(values?.fileSize ?? 0)
+            if let maxAge, now.timeIntervalSince(mtime) > maxAge {
+                try? fm.removeItem(at: url)
+                continue
+            }
+            kept.append(FileEntry(url: url, mtime: mtime, size: size))
+            totalBytes += size
+        }
+
+        guard kept.count > maxFiles || totalBytes > maxBytes else { return }
+        kept.sort { $0.mtime < $1.mtime }
+
+        var remainingFiles = kept.count
+        var remainingBytes = totalBytes
+        for item in kept {
+            if remainingFiles <= maxFiles && remainingBytes <= maxBytes {
+                break
+            }
+            try? fm.removeItem(at: item.url)
+            remainingFiles -= 1
+            remainingBytes -= item.size
+        }
+    }
+
+    func clearAll() {
+        memLyrics.removeAll()
+        memLyricsOrder.removeAll()
+        memFetched.removeAll()
+        memFetchedOrder.removeAll()
+        for dir in [cacheDir, fetchedDir] {
+            guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+                continue
+            }
+            for file in files {
+                try? FileManager.default.removeItem(at: file)
+            }
         }
     }
 
     func stats() -> (count: Int, bytes: Int64) {
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: cacheDir,
-            includingPropertiesForKeys: [.fileSizeKey]
-        ) else {
-            return (0, 0)
-        }
+        var count = 0
         var total: Int64 = 0
-        for file in files {
-            let values = try? file.resourceValues(forKeys: [.fileSizeKey])
-            total += Int64(values?.fileSize ?? 0)
+        for dir in [cacheDir, fetchedDir] {
+            guard let files = try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.fileSizeKey]
+            ) else {
+                continue
+            }
+            count += files.count
+            for file in files {
+                let values = try? file.resourceValues(forKeys: [.fileSizeKey])
+                total += Int64(values?.fileSize ?? 0)
+            }
         }
-        return (files.count, total)
+        return (count, total)
     }
 }
 
@@ -128,8 +355,86 @@ enum LyricsTranslator {
         let romaji: String?
     }
 
+    /// Linear-time O(N) bounded-memory UTF-8 JSON object extractor that yields complete flat
+    /// `{"i": ...}` items as SSE tokens arrive — supports both `[...]` arrays and wrapped
+    /// `{"lyrics": [...]}` objects (e.g. Ollama `format: "json"`), and compacts consumed bytes.
+    private struct IncrementalTranslatedItemScanner {
+        private var buffer: [UInt8] = []
+        private var cursor: Int = 0
+        private var inString: Bool = false
+        private var escaped: Bool = false
+        private var lastOpenBrace: Int? = nil
+        private let decoder = JSONDecoder()
+
+        mutating func feed(_ textDelta: String) -> [TranslatedItem] {
+            guard !textDelta.isEmpty else { return [] }
+            buffer.append(contentsOf: textDelta.utf8)
+
+            var extracted: [TranslatedItem] = []
+            let count = buffer.count
+
+            while cursor < count {
+                let b = buffer[cursor]
+                if inString {
+                    if escaped {
+                        escaped = false
+                    } else if b == 0x5C { // '\\'
+                        escaped = true
+                    } else if b == 0x22 { // '"'
+                        inString = false
+                    }
+                } else {
+                    if b == 0x22 { // '"'
+                        inString = true
+                    } else if b == 0x7B { // '{'
+                        // TranslatedItem has only flat scalar fields, so the most recent `{` always starts a candidate item
+                        lastOpenBrace = cursor
+                    } else if b == 0x7D { // '}'
+                        if let objStart = lastOpenBrace {
+                            let slice = Data(buffer[objStart...cursor])
+                            if let item = try? decoder.decode(TranslatedItem.self, from: slice) {
+                                extracted.append(item)
+                            }
+                            lastOpenBrace = nil
+                        }
+                    }
+                }
+                cursor += 1
+            }
+
+            // Compact consumed prefix so streaming large batches stays O(single-line) in RAM
+            if let openStart = lastOpenBrace {
+                if openStart > 4096 {
+                    buffer.removeFirst(openStart)
+                    cursor -= openStart
+                    lastOpenBrace = 0
+                }
+            } else if cursor > 0 {
+                buffer.removeAll(keepingCapacity: true)
+                cursor = 0
+            }
+
+            return extracted
+        }
+    }
+
+    private static let keyRedactionRegex = try! NSRegularExpression(
+        pattern: #"([?&]key=)[^&\s\"']+"#,
+        options: [.caseInsensitive]
+    )
+
+    static func sanitizeErrorDescription(_ message: String) -> String {
+        guard message.lowercased().contains("key=") else { return message }
+        let range = NSRange(message.startIndex..<message.endIndex, in: message)
+        return keyRedactionRegex.stringByReplacingMatches(in: message, range: range, withTemplate: "$1[REDACTED]")
+    }
+
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
         config.timeoutIntervalForRequest = 45
         config.timeoutIntervalForResource = 90
         return URLSession(configuration: config)
@@ -145,6 +450,7 @@ enum LyricsTranslator {
         onProgress: @escaping @Sendable (String) -> Void,
         onPartialUpdate: @escaping @Sendable ([LyricLine]) -> Void
     ) async throws -> [LyricLine] {
+        guard !lines.isEmpty else { return lines }
         if config.preset.requiresAPIKey && config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw TranslationError.missingAPIKey
         }
@@ -165,40 +471,62 @@ enum LyricsTranslator {
             let end = min(start + chunkSize, lines.count)
             let slice = Array(lines[start..<end])
 
-            onProgress(totalChunks > 1 ? "AI 翻译中 (\(stepIndex + 1)/\(totalChunks))…" : "AI 翻译中…")
+            onProgress(totalChunks > 1 ? "AI 流式翻译中 (\(stepIndex + 1)/\(totalChunks))…" : "AI 流式翻译中…")
+
+            var streamLookup: [Int: TranslatedItem] = [:]
+            var lastStreamEmit = Date.distantPast
+            let baseSnapshot = result
 
             let items = try await translateBatch(
                 slice,
                 trackTitle: trackTitle,
                 artist: artist,
                 language: language,
-                config: config
+                config: config,
+                onIncrementalItems: { newItems in
+                    for item in newItems {
+                        streamLookup[item.i] = item
+                    }
+                    let now = Date()
+                    guard now.timeIntervalSince(lastStreamEmit) >= 0.075 else { return }
+                    lastStreamEmit = now
+                    var preview = baseSnapshot
+                    Self.applyLookup(streamLookup, into: &preview, range: start..<end)
+                    onPartialUpdate(preview)
+                }
             )
 
-            var lookup: [Int: TranslatedItem] = [:]
+            var lookup: [Int: TranslatedItem] = streamLookup
             for item in items {
                 lookup[item.i] = item
             }
 
-            for idx in start..<end {
-                let lineID = result[idx].id
-                if let translated = lookup[lineID] {
-                    if let zh = translated.zh?.trimmingCharacters(in: .whitespacesAndNewlines), !zh.isEmpty {
-                        result[idx].translation = zh
-                    }
-                    if let kana = translated.kana?.trimmingCharacters(in: .whitespacesAndNewlines), !kana.isEmpty {
-                        result[idx].kana = kana
-                    }
-                    if let romaji = translated.romaji?.trimmingCharacters(in: .whitespacesAndNewlines), !romaji.isEmpty {
-                        result[idx].romaji = romaji
-                    }
-                }
-            }
-
+            Self.applyLookup(lookup, into: &result, range: start..<end)
             onPartialUpdate(result)
         }
 
         return result
+    }
+
+    private static func applyLookup(
+        _ lookup: [Int: TranslatedItem],
+        into lines: inout [LyricLine],
+        range: Range<Int>
+    ) {
+        for idx in range {
+            let lineID = lines[idx].id
+            if let translated = lookup[lineID] {
+                if let zh = translated.zh?.trimmingCharacters(in: .whitespacesAndNewlines), !zh.isEmpty {
+                    lines[idx].translation = zh
+                }
+                if let kana = translated.kana?.trimmingCharacters(in: .whitespacesAndNewlines), !kana.isEmpty {
+                    lines[idx].kana = kana
+                }
+                if let romaji = translated.romaji?.trimmingCharacters(in: .whitespacesAndNewlines), !romaji.isEmpty {
+                    lines[idx].romaji = romaji
+                }
+            }
+        }
     }
 
     static func testConnection(config: ProviderConfig) async throws -> String {
@@ -295,7 +623,8 @@ enum LyricsTranslator {
         trackTitle: String,
         artist: String,
         language: SongLanguage,
-        config: ProviderConfig
+        config: ProviderConfig,
+        onIncrementalItems: (([TranslatedItem]) -> Void)? = nil
     ) async throws -> [TranslatedItem] {
         let numberedLines = lines.map { "\($0.id): \($0.original)" }.joined(separator: "\n")
 
@@ -331,17 +660,78 @@ enum LyricsTranslator {
         \(numberedLines)
         """
 
+        var scanner = IncrementalTranslatedItemScanner()
+        var streamedItems: [TranslatedItem] = []
+        let handleDelta: (String) -> Void = { delta in
+            guard onIncrementalItems != nil else { return }
+            let found = scanner.feed(delta)
+            if !found.isEmpty {
+                streamedItems.append(contentsOf: found)
+                onIncrementalItems?(found)
+            }
+        }
+
         let rawText: String
-        switch config.preset {
-        case .gemini:
-            rawText = try await callGemini(systemPrompt: systemPrompt, userPrompt: userPrompt, config: config)
-        case .openai, .deepseek, .customOpenAI:
-            rawText = try await callOpenAICompatible(systemPrompt: systemPrompt, userPrompt: userPrompt, config: config)
-        case .ollama:
-            rawText = try await callOllama(systemPrompt: systemPrompt, userPrompt: userPrompt, config: config)
+        if onIncrementalItems != nil {
+            do {
+                switch config.preset {
+                case .gemini:
+                    rawText = try await callGeminiStreaming(
+                        systemPrompt: systemPrompt,
+                        userPrompt: userPrompt,
+                        config: config,
+                        onDelta: handleDelta
+                    )
+                case .openai, .deepseek, .customOpenAI:
+                    rawText = try await callOpenAICompatibleStreaming(
+                        systemPrompt: systemPrompt,
+                        userPrompt: userPrompt,
+                        config: config,
+                        onDelta: handleDelta
+                    )
+                case .ollama:
+                    rawText = try await callOllamaStreaming(
+                        systemPrompt: systemPrompt,
+                        userPrompt: userPrompt,
+                        config: config,
+                        onDelta: handleDelta
+                    )
+                }
+            } catch {
+                // Automatic non-streaming fallback when a proxy/provider fails SSE before emitting items
+                if streamedItems.isEmpty && !Task.isCancelled && shouldFallbackFromStreamingError(error) {
+                    switch config.preset {
+                    case .gemini:
+                        rawText = try await callGemini(systemPrompt: systemPrompt, userPrompt: userPrompt, config: config)
+                    case .openai, .deepseek, .customOpenAI:
+                        rawText = try await callOpenAICompatible(systemPrompt: systemPrompt, userPrompt: userPrompt, config: config)
+                    case .ollama:
+                        rawText = try await callOllama(systemPrompt: systemPrompt, userPrompt: userPrompt, config: config)
+                    }
+                } else {
+                    throw error
+                }
+            }
+        } else {
+            switch config.preset {
+            case .gemini:
+                rawText = try await callGemini(systemPrompt: systemPrompt, userPrompt: userPrompt, config: config)
+            case .openai, .deepseek, .customOpenAI:
+                rawText = try await callOpenAICompatible(systemPrompt: systemPrompt, userPrompt: userPrompt, config: config)
+            case .ollama:
+                rawText = try await callOllama(systemPrompt: systemPrompt, userPrompt: userPrompt, config: config)
+            }
         }
 
         let cleaned = extractJSONArrayString(from: rawText)
+        if let data = cleaned.data(using: .utf8),
+           let fullDecoded = try? JSONDecoder().decode([TranslatedItem].self, from: data),
+           !fullDecoded.isEmpty {
+            return fullDecoded
+        }
+        if !streamedItems.isEmpty {
+            return streamedItems
+        }
         guard let data = cleaned.data(using: .utf8) else {
             throw TranslationError.invalidJSON("UTF-8 编码失败")
         }
@@ -352,15 +742,373 @@ enum LyricsTranslator {
         }
     }
 
-    // MARK: - Providers
+    private static func shouldFallbackFromStreamingError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return false }
+        if let trErr = error as? TranslationError {
+            switch trErr {
+            case .missingAPIKey, .invalidURL:
+                return false
+            case .httpError(let code, _):
+                return code != 401 && code != 403 && code != 429
+            case .emptyResponse, .invalidJSON:
+                return true
+            }
+        }
+        return true
+    }
 
-    private static func callGemini(systemPrompt: String, userPrompt: String, config: ProviderConfig) async throws -> String {
+    // MARK: - Streaming SSE Providers
+
+    /// Byte-level UTF-8 line reader over `URLSession.AsyncBytes`.
+    /// Splits strictly on LF (`0x0A`) so multi-byte UTF-8 sequences split across TCP segments decode intact,
+    /// preserves blank SSE event delimiter lines, and flushes any final unterminated line at EOF.
+    private static func forEachUTF8Line(
+        in bytes: URLSession.AsyncBytes,
+        handleLine: (String) throws -> Bool
+    ) async throws {
+        var lineBuf: [UInt8] = []
+        lineBuf.reserveCapacity(512)
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            if byte == 0x0A {
+                if lineBuf.last == 0x0D {
+                    lineBuf.removeLast()
+                }
+                let line = String(decoding: lineBuf, as: UTF8.self)
+                lineBuf.removeAll(keepingCapacity: true)
+                if try !handleLine(line) {
+                    return
+                }
+            } else {
+                lineBuf.append(byte)
+            }
+        }
+        if !lineBuf.isEmpty {
+            if lineBuf.last == 0x0D {
+                lineBuf.removeLast()
+            }
+            let line = String(decoding: lineBuf, as: UTF8.self)
+            _ = try handleLine(line)
+        }
+    }
+
+    private static func makeGeminiRequest(
+        baseURL: String,
+        model: String,
+        apiKey: String,
+        streaming: Bool,
+        body: Data
+    ) throws -> URLRequest {
+        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = streaming ? ":streamGenerateContent?alt=sse" : ":generateContent"
+        guard let probeURL = URL(string: "\(base)/models/\(cleanModel)\(suffix)") else {
+            throw TranslationError.invalidURL
+        }
+        let isOfficialGoogle = probeURL.host?.lowercased() == "generativelanguage.googleapis.com"
+        let finalURL: URL
+        if isOfficialGoogle {
+            finalURL = probeURL
+        } else {
+            let sep = streaming ? "&" : "?"
+            guard let customURL = URL(string: "\(base)/models/\(cleanModel)\(suffix)\(sep)key=\(key)") else {
+                throw TranslationError.invalidURL
+            }
+            finalURL = customURL
+        }
+        var request = URLRequest(url: finalURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !key.isEmpty {
+            request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        }
+        request.httpBody = body
+        return request
+    }
+
+    private struct GeminiResponsePayload: Decodable {
+        struct Candidate: Decodable {
+            struct Content: Decodable {
+                struct Part: Decodable {
+                    let text: String?
+                    let thought: Bool?
+                }
+                let parts: [Part]?
+            }
+            let content: Content?
+        }
+        let candidates: [Candidate]?
+
+        var primaryText: String? {
+            guard let parts = candidates?.first?.content?.parts, !parts.isEmpty else { return nil }
+            let visible = parts.compactMap { ($0.thought == true) ? nil : $0.text }.joined()
+            return visible.isEmpty ? nil : visible
+        }
+    }
+
+    private static func callGeminiStreaming(
+        systemPrompt: String,
+        userPrompt: String,
+        config: ProviderConfig,
+        onDelta: (String) -> Void
+    ) async throws -> String {
+        let payload: [String: Any] = [
+            "systemInstruction": ["parts": [["text": systemPrompt]]],
+            "contents": [["role": "user", "parts": [["text": userPrompt]]]],
+            "generationConfig": ["temperature": 0.2, "responseMimeType": "application/json"]
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let request = try makeGeminiRequest(
+            baseURL: config.baseURL,
+            model: config.model,
+            apiKey: config.apiKey,
+            streaming: true,
+            body: body
+        )
+
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else { throw TranslationError.emptyResponse }
+        guard (200...299).contains(http.statusCode) else {
+            var errBytes: [UInt8] = []
+            for try await b in bytes.prefix(512) { errBytes.append(b) }
+            throw TranslationError.httpError(http.statusCode, String(decoding: errBytes, as: UTF8.self))
+        }
+
+        let decoder = JSONDecoder()
+        var accumulated = ""
+        var nonSSELines: [String] = []
+        var pendingDataLines: [String] = []
+
+        func flushPendingEvent() {
+            guard !pendingDataLines.isEmpty else { return }
+            let joined = pendingDataLines.joined(separator: "\n")
+            pendingDataLines.removeAll(keepingCapacity: true)
+            if let data = joined.data(using: .utf8),
+               let chunk = try? decoder.decode(GeminiResponsePayload.self, from: data),
+               let text = chunk.primaryText {
+                accumulated += text
+                onDelta(text)
+            }
+        }
+
+        try await forEachUTF8Line(in: bytes) { line in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                flushPendingEvent()
+                return true
+            }
+            if trimmed.hasPrefix("data:") {
+                let jsonStr = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if jsonStr == "[DONE]" {
+                    flushPendingEvent()
+                    return false
+                }
+                pendingDataLines.append(jsonStr)
+                // Fast path: emit single-line SSE JSON immediately without waiting for blank delimiter line
+                if pendingDataLines.count == 1,
+                   let data = jsonStr.data(using: .utf8),
+                   let chunk = try? decoder.decode(GeminiResponsePayload.self, from: data) {
+                    pendingDataLines.removeAll(keepingCapacity: true)
+                    if let text = chunk.primaryText {
+                        accumulated += text
+                        onDelta(text)
+                    }
+                }
+            } else if trimmed.hasPrefix("event:") || trimmed.hasPrefix("id:") || trimmed.hasPrefix("retry:") || trimmed.hasPrefix(":") {
+                return true
+            } else {
+                nonSSELines.append(line)
+            }
+            return true
+        }
+        flushPendingEvent()
+
+        if accumulated.isEmpty && !nonSSELines.isEmpty {
+            let joined = nonSSELines.joined(separator: "\n")
+            if let data = joined.data(using: .utf8),
+               let chunk = try? decoder.decode(GeminiResponsePayload.self, from: data),
+               let text = chunk.primaryText {
+                onDelta(text)
+                return text
+            }
+        }
+        guard !accumulated.isEmpty else { throw TranslationError.emptyResponse }
+        return accumulated
+    }
+
+    private static func callOpenAICompatibleStreaming(
+        systemPrompt: String,
+        userPrompt: String,
+        config: ProviderConfig,
+        onDelta: (String) -> Void
+    ) async throws -> String {
         let base = config.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        let model = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: "\(base)/models/\(model):generateContent?key=\(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))") else {
+        let endpoint = base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
+        guard let url = URL(string: endpoint) else {
             throw TranslationError.invalidURL
         }
 
+        let payload: [String: Any] = [
+            "model": config.model.trimmingCharacters(in: .whitespacesAndNewlines),
+            "temperature": 0.2,
+            "stream": true,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userPrompt]
+            ]
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else { throw TranslationError.emptyResponse }
+        guard (200...299).contains(http.statusCode) else {
+            var errBytes: [UInt8] = []
+            for try await b in bytes.prefix(512) { errBytes.append(b) }
+            throw TranslationError.httpError(http.statusCode, String(decoding: errBytes, as: UTF8.self))
+        }
+
+        struct OpenAIStreamChunk: Decodable {
+            struct Choice: Decodable {
+                struct Delta: Decodable { let content: String? }
+                let delta: Delta?
+                let message: Delta?
+            }
+            let choices: [Choice]?
+        }
+
+        let decoder = JSONDecoder()
+        var accumulated = ""
+        var nonSSELines: [String] = []
+        var pendingDataLines: [String] = []
+
+        func flushPendingEvent() {
+            guard !pendingDataLines.isEmpty else { return }
+            let joined = pendingDataLines.joined(separator: "\n")
+            pendingDataLines.removeAll(keepingCapacity: true)
+            if let data = joined.data(using: .utf8),
+               let chunk = try? decoder.decode(OpenAIStreamChunk.self, from: data),
+               let delta = chunk.choices?.first?.delta?.content ?? chunk.choices?.first?.message?.content,
+               !delta.isEmpty {
+                accumulated += delta
+                onDelta(delta)
+            }
+        }
+
+        try await forEachUTF8Line(in: bytes) { line in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                flushPendingEvent()
+                return true
+            }
+            if trimmed.hasPrefix("data:") {
+                let jsonStr = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if jsonStr == "[DONE]" {
+                    flushPendingEvent()
+                    return false
+                }
+                pendingDataLines.append(jsonStr)
+                if pendingDataLines.count == 1,
+                   let data = jsonStr.data(using: .utf8),
+                   let chunk = try? decoder.decode(OpenAIStreamChunk.self, from: data) {
+                    pendingDataLines.removeAll(keepingCapacity: true)
+                    if let delta = chunk.choices?.first?.delta?.content ?? chunk.choices?.first?.message?.content,
+                       !delta.isEmpty {
+                        accumulated += delta
+                        onDelta(delta)
+                    }
+                }
+            } else if trimmed.hasPrefix("event:") || trimmed.hasPrefix("id:") || trimmed.hasPrefix("retry:") || trimmed.hasPrefix(":") {
+                return true
+            } else {
+                nonSSELines.append(line)
+            }
+            return true
+        }
+        flushPendingEvent()
+
+        if accumulated.isEmpty && !nonSSELines.isEmpty {
+            let joined = nonSSELines.joined(separator: "\n")
+            if let data = joined.data(using: .utf8),
+               let chunk = try? decoder.decode(OpenAIStreamChunk.self, from: data),
+               let text = chunk.choices?.first?.message?.content ?? chunk.choices?.first?.delta?.content,
+               !text.isEmpty {
+                onDelta(text)
+                return text
+            }
+        }
+        guard !accumulated.isEmpty else { throw TranslationError.emptyResponse }
+        return accumulated
+    }
+
+    private static func callOllamaStreaming(
+        systemPrompt: String,
+        userPrompt: String,
+        config: ProviderConfig,
+        onDelta: (String) -> Void
+    ) async throws -> String {
+        let base = config.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: "\(base)/api/chat") else {
+            throw TranslationError.invalidURL
+        }
+
+        let payload: [String: Any] = [
+            "model": config.model.trimmingCharacters(in: .whitespacesAndNewlines),
+            "stream": true,
+            "format": "json",
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userPrompt]
+            ]
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else { throw TranslationError.emptyResponse }
+        guard (200...299).contains(http.statusCode) else {
+            var errBytes: [UInt8] = []
+            for try await b in bytes.prefix(512) { errBytes.append(b) }
+            throw TranslationError.httpError(http.statusCode, String(decoding: errBytes, as: UTF8.self))
+        }
+
+        struct OllamaChunk: Decodable {
+            struct Message: Decodable { let content: String? }
+            let message: Message?
+        }
+
+        let decoder = JSONDecoder()
+        var accumulated = ""
+
+        try await forEachUTF8Line(in: bytes) { line in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return true }
+            if let data = trimmed.data(using: .utf8),
+               let chunk = try? decoder.decode(OllamaChunk.self, from: data),
+               let delta = chunk.message?.content,
+               !delta.isEmpty {
+                accumulated += delta
+                onDelta(delta)
+            }
+            return true
+        }
+
+        guard !accumulated.isEmpty else { throw TranslationError.emptyResponse }
+        return accumulated
+    }
+
+    // MARK: - Providers
+
+    private static func callGemini(systemPrompt: String, userPrompt: String, config: ProviderConfig) async throws -> String {
         let payload: [String: Any] = [
             "systemInstruction": [
                 "parts": [["text": systemPrompt]]
@@ -374,10 +1122,14 @@ enum LyricsTranslator {
             ]
         ]
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let request = try makeGeminiRequest(
+            baseURL: config.baseURL,
+            model: config.model,
+            apiKey: config.apiKey,
+            streaming: false,
+            body: body
+        )
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw TranslationError.emptyResponse }
@@ -385,19 +1137,8 @@ enum LyricsTranslator {
             throw TranslationError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
         }
 
-        struct GeminiResponse: Decodable {
-            struct Candidate: Decodable {
-                struct Content: Decodable {
-                    struct Part: Decodable { let text: String? }
-                    let parts: [Part]?
-                }
-                let content: Content?
-            }
-            let candidates: [Candidate]?
-        }
-
-        let decoded = try JSONDecoder().decode(GeminiResponse.self, from: data)
-        guard let text = decoded.candidates?.first?.content?.parts?.first?.text, !text.isEmpty else {
+        let decoded = try JSONDecoder().decode(GeminiResponsePayload.self, from: data)
+        guard let text = decoded.primaryText else {
             throw TranslationError.emptyResponse
         }
         return text

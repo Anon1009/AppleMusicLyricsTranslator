@@ -9,6 +9,8 @@ namespace AppleMusicLyricsTranslator;
 public sealed class TrayIconManager : IDisposable
 {
     private readonly Forms.NotifyIcon _notifyIcon;
+    private readonly Forms.ContextMenuStrip _menu;
+    private readonly Icon? _ownedIcon;
     private readonly AppSettings _settings;
     private readonly LyricsCoordinator _coordinator;
     private readonly Action _onOpenSettings;
@@ -25,22 +27,44 @@ public sealed class TrayIconManager : IDisposable
         _onOpenSettings = onOpenSettings;
         _onQuit = onQuit;
 
+        var (icon, owned) = LoadTrayIcon();
+        _ownedIcon = owned ? icon : null;
+
         _notifyIcon = new Forms.NotifyIcon
         {
-            Icon = LoadTrayIcon(),
+            Icon = icon,
             Text = "Apple Music & Spotify 歌词翻译",
             Visible = true
         };
 
-        var menu = new Forms.ContextMenuStrip();
-        menu.Opening += (_, _) => RebuildMenu(menu);
-        _notifyIcon.ContextMenuStrip = menu;
-        _notifyIcon.DoubleClick += (_, _) => Application.Current.Dispatcher.Invoke(_onOpenSettings);
+        _menu = new Forms.ContextMenuStrip();
+        _menu.Opening += (_, _) => RebuildMenu(_menu);
+        _notifyIcon.ContextMenuStrip = _menu;
+        _notifyIcon.DoubleClick += (_, _) => InvokeOnUi(_onOpenSettings);
+    }
+
+    private static void InvokeOnUi(Action action)
+    {
+        Application.Current?.Dispatcher.Invoke(action);
+    }
+
+    private static void DisposeToolStripItems(Forms.ToolStripItemCollection items)
+    {
+        while (items.Count > 0)
+        {
+            var item = items[items.Count - 1];
+            items.RemoveAt(items.Count - 1);
+            if (item is Forms.ToolStripDropDownItem dd && dd.HasDropDownItems)
+            {
+                DisposeToolStripItems(dd.DropDownItems);
+            }
+            item.Dispose();
+        }
     }
 
     private void RebuildMenu(Forms.ContextMenuStrip menu)
     {
-        menu.Items.Clear();
+        DisposeToolStripItems(menu.Items);
 
         string headerText = _coordinator.Track.IsEmpty
             ? "未在播放（支持 Apple Music / Spotify / 网易云 / QQ 音乐）"
@@ -58,21 +82,21 @@ public sealed class TrayIconManager : IDisposable
         {
             Checked = _settings.ShowFloatingWindow
         };
-        showItem.Click += (_, _) => Application.Current.Dispatcher.Invoke(() => _settings.ShowFloatingWindow = !_settings.ShowFloatingWindow);
+        showItem.Click += (_, _) => InvokeOnUi(() => _settings.ShowFloatingWindow = !_settings.ShowFloatingWindow);
         menu.Items.Add(showItem);
 
         var lockItem = new Forms.ToolStripMenuItem("锁定鼠标穿透 (Ctrl+Shift+K)")
         {
             Checked = _settings.ClickThroughLocked
         };
-        lockItem.Click += (_, _) => Application.Current.Dispatcher.Invoke(() => _settings.ClickThroughLocked = !_settings.ClickThroughLocked);
+        lockItem.Click += (_, _) => InvokeOnUi(() => _settings.ClickThroughLocked = !_settings.ClickThroughLocked);
         menu.Items.Add(lockItem);
 
         var transItem = new Forms.ToolStripMenuItem("显示中文翻译")
         {
             Checked = _settings.ShowTranslation
         };
-        transItem.Click += (_, _) => Application.Current.Dispatcher.Invoke(() => _settings.ShowTranslation = !_settings.ShowTranslation);
+        transItem.Click += (_, _) => InvokeOnUi(() => _settings.ShowTranslation = !_settings.ShowTranslation);
         menu.Items.Add(transItem);
 
         var readingMenu = new Forms.ToolStripMenuItem("注音模式");
@@ -83,12 +107,12 @@ public sealed class TrayIconManager : IDisposable
         menu.Items.Add(readingMenu);
 
         var offsetMenu = new Forms.ToolStripMenuItem($"时间轴偏移 ({_coordinator.TimeOffset:+0.0;-0.0;0.0}s)");
-        var minusItem = new Forms.ToolStripMenuItem("-0.2s（提前）");
-        minusItem.Click += (_, _) => Application.Current.Dispatcher.Invoke(() => _coordinator.AdjustOffset(-0.2));
-        var resetItem = new Forms.ToolStripMenuItem("重置为 0.0s");
-        resetItem.Click += (_, _) => Application.Current.Dispatcher.Invoke(() => _coordinator.ResetOffset());
-        var plusItem = new Forms.ToolStripMenuItem("+0.2s（延后）");
-        plusItem.Click += (_, _) => Application.Current.Dispatcher.Invoke(() => _coordinator.AdjustOffset(0.2));
+        var minusItem = new Forms.ToolStripMenuItem("-0.2s（延后 / Ctrl+Alt+[）");
+        minusItem.Click += (_, _) => InvokeOnUi(() => _coordinator.AdjustOffset(-0.2));
+        var resetItem = new Forms.ToolStripMenuItem("重置为 0.0s (Ctrl+Alt+0)");
+        resetItem.Click += (_, _) => InvokeOnUi(() => _coordinator.ResetOffset());
+        var plusItem = new Forms.ToolStripMenuItem("+0.2s（提前 / Ctrl+Alt+]）");
+        plusItem.Click += (_, _) => InvokeOnUi(() => _coordinator.AdjustOffset(0.2));
         offsetMenu.DropDownItems.Add(minusItem);
         offsetMenu.DropDownItems.Add(resetItem);
         offsetMenu.DropDownItems.Add(plusItem);
@@ -97,60 +121,72 @@ public sealed class TrayIconManager : IDisposable
         if (_coordinator.HasManualOverride)
         {
             var restoreItem = new Forms.ToolStripMenuItem("恢复自动匹配歌词");
-            restoreItem.Click += (_, _) => Application.Current.Dispatcher.Invoke(() => _coordinator.ClearManualLyricsOverride());
+            restoreItem.Click += (_, _) => InvokeOnUi(() => _coordinator.ClearManualLyricsOverride());
             menu.Items.Add(restoreItem);
         }
 
         menu.Items.Add(new Forms.ToolStripSeparator());
 
+        var exportItem = new Forms.ToolStripMenuItem("导出双语 LRC 歌词…")
+        {
+            Enabled = _coordinator.Lines.Count > 0
+        };
+        exportItem.Click += (_, _) => InvokeOnUi(() => _coordinator.ExportCurrentBilingualLrc());
+        menu.Items.Add(exportItem);
+
         var retranslateItem = new Forms.ToolStripMenuItem("AI 重新翻译当前歌曲")
         {
             Enabled = !_coordinator.Track.IsEmpty
         };
-        retranslateItem.Click += (_, _) => Application.Current.Dispatcher.Invoke(() => _coordinator.RetranslateCurrentTrack());
+        retranslateItem.Click += (_, _) => InvokeOnUi(() => _coordinator.RetranslateCurrentTrack());
         menu.Items.Add(retranslateItem);
 
         var settingsItem = new Forms.ToolStripMenuItem("设置 / 搜词…");
-        settingsItem.Click += (_, _) => Application.Current.Dispatcher.Invoke(_onOpenSettings);
+        settingsItem.Click += (_, _) => InvokeOnUi(_onOpenSettings);
         menu.Items.Add(settingsItem);
 
         var quitItem = new Forms.ToolStripMenuItem("退出");
-        quitItem.Click += (_, _) => Application.Current.Dispatcher.Invoke(_onQuit);
+        quitItem.Click += (_, _) => InvokeOnUi(_onQuit);
         menu.Items.Add(quitItem);
     }
 
     private void AddReadingOption(Forms.ToolStripMenuItem parent, string label, ReadingMode mode)
     {
         var item = new Forms.ToolStripMenuItem(label) { Checked = _settings.ReadingMode == mode };
-        item.Click += (_, _) => Application.Current.Dispatcher.Invoke(() => _settings.ReadingMode = mode);
+        item.Click += (_, _) => InvokeOnUi(() => _settings.ReadingMode = mode);
         parent.DropDownItems.Add(item);
     }
 
-    private static Icon LoadTrayIcon()
+    private static (Icon Icon, bool Owned) LoadTrayIcon()
     {
         try
         {
             var iconPath = Path.Combine(AppContext.BaseDirectory, "Resources", "AppIcon.ico");
             if (File.Exists(iconPath))
             {
-                return new Icon(iconPath);
+                return (new Icon(iconPath), true);
             }
             var streamInfo = Application.GetResourceStream(new Uri("pack://application:,,,/Resources/AppIcon.ico"));
             if (streamInfo?.Stream is not null)
             {
-                return new Icon(streamInfo.Stream);
+                using var stream = streamInfo.Stream;
+                return (new Icon(stream), true);
             }
         }
         catch
         {
             // Fallback to default icon
         }
-        return SystemIcons.Application;
+        return (SystemIcons.Application, false);
     }
 
     public void Dispose()
     {
         _notifyIcon.Visible = false;
+        _notifyIcon.ContextMenuStrip = null;
+        DisposeToolStripItems(_menu.Items);
+        _menu.Dispose();
         _notifyIcon.Dispose();
+        _ownedIcon?.Dispose();
     }
 }

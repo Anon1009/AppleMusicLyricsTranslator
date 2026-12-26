@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -12,6 +14,8 @@ public partial class SettingsWindow : Window
     private readonly AppSettings _settings;
     private readonly LyricsCoordinator _coordinator;
     private bool _isInitializing = true;
+    private bool _isClosed;
+    private CancellationTokenSource? _searchCts;
 
     private sealed record ComboOption<T>(T Value, string Label)
     {
@@ -36,6 +40,23 @@ public partial class SettingsWindow : Window
                 SearchQueryBox.Text = $"{_coordinator.Track.Name} {_coordinator.Track.Artist}".Trim();
             }
         };
+
+        Closed += (_, _) =>
+        {
+            _isClosed = true;
+            if (!_isInitializing)
+            {
+                _settings.ApiBaseUrl = BaseUrlBox.Text.Trim();
+                _settings.ModelName = ModelNameBox.Text.Trim();
+            }
+            var prev = _searchCts;
+            _searchCts = null;
+            if (prev is not null)
+            {
+                try { prev.Cancel(); } catch { }
+                prev.Dispose();
+            }
+        };
     }
 
     private void PopulateCombos()
@@ -58,6 +79,7 @@ public partial class SettingsWindow : Window
         PreferredSourceCombo.ItemsSource = new[]
         {
             new ComboOption<PreferredLyricsSource>(PreferredLyricsSource.NetEaseFirst, "网易云音乐优先（中日韩推荐）"),
+            new ComboOption<PreferredLyricsSource>(PreferredLyricsSource.QQMusicFirst, "QQ 音乐优先（华语/日韩曲库）"),
             new ComboOption<PreferredLyricsSource>(PreferredLyricsSource.LrclibFirst, "LRCLIB 优先（欧美推荐）")
         };
 
@@ -85,6 +107,7 @@ public partial class SettingsWindow : Window
         BaseUrlBox.Text = _settings.ApiBaseUrl;
         ModelNameBox.Text = _settings.ModelName;
         ApiKeyBox.Password = _settings.ApiKey;
+        AppleMusicTokenBox.Password = _settings.AppleMusicMediaUserToken;
         UpdateApiKeyVisibility();
 
         SelectCombo(PlayerFilterCombo, _settings.PlayerFilterMode);
@@ -104,6 +127,13 @@ public partial class SettingsWindow : Window
         FontSizeLabel.Text = $"字体大小：{(int)_settings.FontSize} pt";
         OpacitySlider.Value = _settings.BackgroundOpacity;
         OpacityLabel.Text = $"背景不透明度：{(int)Math.Round(_settings.BackgroundOpacity * 100)}%";
+
+        RefreshCacheStats();
+        RefreshManualOverrideState();
+        if (string.IsNullOrWhiteSpace(SearchQueryBox.Text) && !_coordinator.Track.IsEmpty)
+        {
+            SearchQueryBox.Text = $"{_coordinator.Track.Name} {_coordinator.Track.Artist}".Trim();
+        }
 
         _isInitializing = false;
     }
@@ -155,6 +185,39 @@ public partial class SettingsWindow : Window
         _settings.ApiKey = ApiKeyBox.Password;
     }
 
+    private void AppleMusicTokenBox_PasswordChanged(object sender, RoutedEventArgs e)
+    {
+        if (_isInitializing) return;
+        _settings.AppleMusicMediaUserToken = AppleMusicTokenBox.Password;
+    }
+
+    private async void TestAppleMusicButton_Click(object sender, RoutedEventArgs e)
+    {
+        _settings.AppleMusicMediaUserToken = AppleMusicTokenBox.Password;
+        TestAppleMusicButton.IsEnabled = false;
+        AppleMusicTestStatusText.Foreground = Brushes.Gray;
+        AppleMusicTestStatusText.Text = "正在验证 Apple Music Token…";
+
+        try
+        {
+            var msg = await LyricsFetcher.TestAppleMusicTokenAsync(_settings.AppleMusicMediaUserToken);
+            if (_isClosed) return;
+            AppleMusicTestStatusText.Foreground = Brushes.ForestGreen;
+            AppleMusicTestStatusText.Text = msg;
+            _coordinator.ReloadCurrentTrackLyrics();
+        }
+        catch (Exception ex)
+        {
+            if (_isClosed) return;
+            AppleMusicTestStatusText.Foreground = Brushes.Crimson;
+            AppleMusicTestStatusText.Text = ex.Message;
+        }
+        finally
+        {
+            if (!_isClosed) TestAppleMusicButton.IsEnabled = true;
+        }
+    }
+
     private async void TestConnectionButton_Click(object sender, RoutedEventArgs e)
     {
         _settings.ApiBaseUrl = BaseUrlBox.Text.Trim();
@@ -173,17 +236,19 @@ public partial class SettingsWindow : Window
                 _settings.ModelName,
                 _settings.ApiKey);
             var msg = await LyricsTranslator.TestConnectionAsync(config);
+            if (_isClosed) return;
             TestStatusText.Foreground = Brushes.ForestGreen;
             TestStatusText.Text = msg;
         }
         catch (Exception ex)
         {
+            if (_isClosed) return;
             TestStatusText.Foreground = Brushes.Crimson;
             TestStatusText.Text = ex.Message;
         }
         finally
         {
-            TestConnectionButton.IsEnabled = true;
+            if (!_isClosed) TestConnectionButton.IsEnabled = true;
         }
     }
 
@@ -193,7 +258,14 @@ public partial class SettingsWindow : Window
         if (PlayerFilterCombo.SelectedItem is ComboOption<PlayerFilterMode> opt)
         {
             _settings.PlayerFilterMode = opt.Value;
-            await _coordinator.MediaMonitor.RefreshAsync();
+            try
+            {
+                await _coordinator.MediaMonitor.RefreshAsync();
+            }
+            catch
+            {
+                // Ignore transient SMTC refresh failures
+            }
         }
     }
 
@@ -280,24 +352,50 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private async System.Threading.Tasks.Task RunSearchAsync()
+    private async Task RunSearchAsync()
     {
         var q = SearchQueryBox.Text.Trim();
         if (string.IsNullOrEmpty(q)) return;
+
+        var prevCts = _searchCts;
+        var cts = new CancellationTokenSource();
+        _searchCts = cts;
+        var token = cts.Token;
+        if (prevCts is not null)
+        {
+            try { prevCts.Cancel(); } catch { }
+            prevCts.Dispose();
+        }
 
         SearchButton.IsEnabled = false;
         SearchButton.Content = "搜索中…";
         EmptySearchHintText.Visibility = Visibility.Collapsed;
         try
         {
-            var results = await LyricsFetcher.SearchCandidatesAsync(q);
+            var results = await LyricsFetcher.SearchCandidatesAsync(q, token);
+            if (_isClosed || token.IsCancellationRequested) return;
             SearchResultsList.ItemsSource = results;
+            EmptySearchHintText.Text = "未找到匹配的歌词，请尝试简化歌名或使用外语原名重试。";
             EmptySearchHintText.Visibility = results.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by newer search or window close
+        }
+        catch (Exception ex)
+        {
+            if (_isClosed || token.IsCancellationRequested) return;
+            SearchResultsList.ItemsSource = null;
+            EmptySearchHintText.Text = $"搜索失败：{ex.Message}";
+            EmptySearchHintText.Visibility = Visibility.Visible;
         }
         finally
         {
-            SearchButton.IsEnabled = true;
-            SearchButton.Content = "搜索";
+            if (!_isClosed && !token.IsCancellationRequested)
+            {
+                SearchButton.IsEnabled = true;
+                SearchButton.Content = "搜索";
+            }
         }
     }
 
@@ -305,9 +403,14 @@ public partial class SettingsWindow : Window
     {
         if (sender is Button { Tag: LyricSearchCandidate item })
         {
-            _coordinator.ApplyManualLyrics(item.RawText, item.TranslatedRawText, item.RomajiRawText, item.Source);
+            _coordinator.ApplyManualLyrics(item.RawText, item.TranslatedRawText, item.RomajiRawText, item.Source, item.YrcRawText);
             RefreshManualOverrideState();
         }
+    }
+
+    private void ExportLrcButton_Click(object sender, RoutedEventArgs e)
+    {
+        _coordinator.ExportCurrentBilingualLrc();
     }
 
     private void ApplyPastedLrcButton_Click(object sender, RoutedEventArgs e)
