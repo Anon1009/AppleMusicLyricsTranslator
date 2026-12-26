@@ -1346,7 +1346,7 @@ public partial class FloatingLyricsWindow : Window
                 }
             }
 
-            var prevTarget = i < _rowAnimTargets.Count ? _rowAnimTargets[i] : (double.NaN, double.NaN);
+            (double Opacity, double Scale) prevTarget = i < _rowAnimTargets.Count ? _rowAnimTargets[i] : (double.NaN, double.NaN);
             bool opacityChanged = double.IsNaN(prevTarget.Opacity) || Math.Abs(prevTarget.Opacity - targetOpacity) > 0.005;
             bool scaleChanged = double.IsNaN(prevTarget.Scale) || Math.Abs(prevTarget.Scale - targetScale) > 0.001;
 
