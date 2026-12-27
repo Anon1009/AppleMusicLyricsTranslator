@@ -181,7 +181,7 @@ final class AppUpdater: ObservableObject {
                 let localBinSha = (try? await Task.detached(priority: .utility) { try Self.sha256Hex(of: binURL) }.value) ?? ""
                 let localIconSha = (try? await Task.detached(priority: .utility) { try Self.sha256Hex(of: iconURL) }.value) ?? ""
 
-                let isSame = (!targetSha.isEmpty && localBinSha == targetSha) || (targetSha.isEmpty && remoteVer == localVer)
+                let isSame = (!targetSha.isEmpty && localBinSha == targetSha) || (!remoteVer.isEmpty && remoteVer == localVer)
                 if isSame {
                     self.state = .upToDate(remoteVer)
                     return
