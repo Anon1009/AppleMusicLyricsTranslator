@@ -190,7 +190,7 @@ full_asset = str(mac.get("fullAsset", ""))
 full_sha = str(mac.get("fullSha256", "")).lower()
 full_size = int(mac.get("fullSize", 0) or 0)
 
-up_to_date = (target_sha and local_bin_sha.lower() == target_sha) or (remote_ver == local_ver and not target_sha)
+up_to_date = (target_sha and local_bin_sha.lower() == target_sha) or (remote_ver and local_ver == remote_ver)
 mode = "none" if up_to_date else "full"
 delta_asset = ""
 delta_sha = ""
@@ -234,7 +234,7 @@ PY
 source "$PLAN_FILE"
 
 if [[ "$MODE" == "none" ]]; then
-  echo "当前已是最新版本 v$REMOTE_VER，无需更新。"
+  echo "当前已是最新版本 v${REMOTE_VER}，无需更新。"
   exit 0
 fi
 
@@ -418,11 +418,11 @@ if mv "$APP_PATH" "$BACKUP_APP"; then
     exit 1
   fi
 else
-  echo "无法移动目标应用（可能需要管理员权限写入 $PARENT_DIR）。" >&2
+  echo "无法移动目标应用（可能需要管理员权限写入 ${PARENT_DIR}）。" >&2
   exit 1
 fi
 
-echo "已成功更新至 v$REMOTE_VER！"
+echo "已成功更新至 v${REMOTE_VER}！"
 if (( NO_RELAUNCH == 0 )) && (( WAS_RUNNING == 1 )); then
   open "$APP_PATH"
   echo "已重新启动 AppleMusicLyricsTranslator。"
