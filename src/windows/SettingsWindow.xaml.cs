@@ -13,6 +13,7 @@ public partial class SettingsWindow : Window
 {
     private readonly AppSettings _settings;
     private readonly LyricsCoordinator _coordinator;
+    private readonly AppUpdater _updater;
     private bool _isInitializing = true;
     private bool _isClosed;
     private CancellationTokenSource? _searchCts;
@@ -22,19 +23,23 @@ public partial class SettingsWindow : Window
         public override string ToString() => Label;
     }
 
-    public SettingsWindow(AppSettings settings, LyricsCoordinator coordinator)
+    public SettingsWindow(AppSettings settings, LyricsCoordinator coordinator, AppUpdater updater)
     {
         _settings = settings;
         _coordinator = coordinator;
+        _updater = updater;
         InitializeComponent();
 
         PopulateCombos();
         LoadFromSettings();
+        _updater.StateChanged += OnUpdaterStateChanged;
+        RefreshUpdaterUi();
 
         Loaded += (_, _) =>
         {
             RefreshCacheStats();
             RefreshManualOverrideState();
+            RefreshUpdaterUi();
             if (string.IsNullOrWhiteSpace(SearchQueryBox.Text) && !_coordinator.Track.IsEmpty)
             {
                 SearchQueryBox.Text = $"{_coordinator.Track.Name} {_coordinator.Track.Artist}".Trim();
@@ -44,6 +49,7 @@ public partial class SettingsWindow : Window
         Closed += (_, _) =>
         {
             _isClosed = true;
+            _updater.StateChanged -= OnUpdaterStateChanged;
             if (!_isInitializing)
             {
                 _settings.ApiBaseUrl = BaseUrlBox.Text.Trim();
@@ -419,6 +425,59 @@ public partial class SettingsWindow : Window
         if (string.IsNullOrEmpty(raw)) return;
         _coordinator.ApplyManualLyrics(raw, source: LyricsSource.Manual);
         RefreshManualOverrideState();
+    }
+
+    public void TriggerUpdateCheck()
+    {
+        if (_isClosed) return;
+        _ = _updater.CheckForUpdatesAsync();
+    }
+
+    private void OnUpdaterStateChanged()
+    {
+        if (_isClosed) return;
+        Dispatcher.BeginInvoke(RefreshUpdaterUi);
+    }
+
+    private void RefreshUpdaterUi()
+    {
+        if (_isClosed) return;
+        UpdateVersionText.Text = $"当前版本：v{_updater.CurrentVersion}";
+        UpdateStatusText.Text = _updater.StatusText;
+        UpdateStatusText.Foreground = _updater.Phase switch
+        {
+            UpdaterPhase.UpToDate => Brushes.DarkGreen,
+            UpdaterPhase.Available => Brushes.DodgerBlue,
+            UpdaterPhase.Error => Brushes.Crimson,
+            _ => Brushes.DimGray
+        };
+        UpdateActionButton.IsEnabled = !_updater.IsBusy;
+        UpdateActionButton.Content = _updater.Phase switch
+        {
+            UpdaterPhase.Checking => "检查中…",
+            UpdaterPhase.Working => "更新中…",
+            UpdaterPhase.Available => "立即增量更新",
+            _ => "检查更新"
+        };
+    }
+
+    private async void UpdateActionButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (_updater.Phase == UpdaterPhase.Available && _updater.AvailablePlan is not null)
+            {
+                await _updater.InstallAvailableUpdateAsync();
+            }
+            else
+            {
+                await _updater.CheckForUpdatesAsync();
+            }
+        }
+        catch
+        {
+            // Errors are surfaced via _updater.StateChanged
+        }
     }
 
     private void RestoreAutoButton_Click(object sender, RoutedEventArgs e)

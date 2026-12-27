@@ -3,6 +3,7 @@ import SwiftUI
 struct MenuBarView: View {
     @ObservedObject var coordinator: LyricsCoordinator
     @ObservedObject var settings: AppSettings
+    @ObservedObject var updater: AppUpdater
     let onOpenSettings: () -> Void
 
     var body: some View {
@@ -81,6 +82,67 @@ struct MenuBarView: View {
                     coordinator.clearManualLyricsOverride()
                 }
                 .controlSize(.small)
+            }
+
+            Divider()
+
+            // One-click delta update row
+            HStack(spacing: 8) {
+                switch updater.state {
+                case .idle:
+                    Text("版本 v\(updater.currentVersion)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("检查更新") {
+                        updater.checkForUpdates()
+                    }
+                    .controlSize(.small)
+                case .checking:
+                    ProgressView().controlSize(.small)
+                    Text("正在检查更新…")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                case .upToDate(let ver):
+                    Text("已是最新 v\(ver)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("重新检查") {
+                        updater.checkForUpdates()
+                    }
+                    .controlSize(.small)
+                case .available(let plan):
+                    Text("发现 v\(plan.remoteVersion) · \(plan.summaryBadge)")
+                        .font(.caption)
+                        .foregroundColor(.accentColor)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("立即更新") {
+                        updater.installAvailableUpdate()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                case .working(let msg):
+                    ProgressView().controlSize(.small)
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                case .error(let msg):
+                    Text(msg)
+                        .font(.caption2)
+                        .foregroundColor(.red)
+                        .lineLimit(1)
+                        .help(msg)
+                    Spacer()
+                    Button("重试") {
+                        updater.checkForUpdates()
+                    }
+                    .controlSize(.small)
+                }
             }
 
             Divider()

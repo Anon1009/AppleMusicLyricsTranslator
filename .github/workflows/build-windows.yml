@@ -46,7 +46,7 @@ jobs:
         run: |
           Get-ChildItem publish-win-x64
           $tag = "${{ github.event.inputs.release_tag }}"
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v1.4.0" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v1.4.1" }
           $zipName = "AppleMusicLyricsTranslator-Windows-x64-$tag.zip"
           Compress-Archive -Path "publish-win-x64/AppleMusicLyricsTranslator.exe" -DestinationPath $zipName -Force
           $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()
@@ -61,9 +61,65 @@ jobs:
           name: AppleMusicLyricsTranslator-Windows-x64
           path: ${{ env.ZIP_NAME }}
 
-      - name: Attach Windows zip to Release (if tag specified)
+      - name: Generate Windows delta patch and update manifest (if tag specified)
         if: ${{ github.event.inputs.release_tag != '' }}
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${{ github.event.inputs.release_tag }}" "${{ env.ZIP_NAME }}" --clobber
+          $tag = "${{ github.event.inputs.release_tag }}"
+          New-Item -ItemType Directory -Path delta-out -Force | Out-Null
+
+          # Download existing update-manifest.json from this release if macOS already uploaded it
+          $existingManifest = ""
+          gh release download "$tag" -p "update-manifest.json" -D delta-tmp --clobber 2>$null
+          if ($LASTEXITCODE -eq 0 -and (Test-Path "delta-tmp/update-manifest.json")) {
+            $existingManifest = "delta-tmp/update-manifest.json"
+          }
+
+          # Find the most recent previous release with a Windows zip to compute a gzdelta-v1 patch
+          $prevArgs = @()
+          $releasesJson = gh release list --limit 6 --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0 -and $releasesJson) {
+            $releases = $releasesJson | ConvertFrom-Json
+            foreach ($r in $releases) {
+              $ptag = [string]$r.tagName
+              if (-not $ptag -or $ptag -eq $tag) { continue }
+              $prevZipName = "AppleMusicLyricsTranslator-Windows-x64-$ptag.zip"
+              $prevDir = "delta-prev-$ptag"
+              New-Item -ItemType Directory -Path $prevDir -Force | Out-Null
+              gh release download "$ptag" -p "$prevZipName" -D $prevDir --clobber 2>$null
+              if ($LASTEXITCODE -eq 0 -and (Test-Path "$prevDir/$prevZipName")) {
+                $prevArgs += "--windows-prev"
+                $prevArgs += "$ptag=$prevDir/$prevZipName"
+                break
+              }
+            }
+          }
+
+          $pyArgs = @(
+            "scripts/build_release_manifest.py",
+            "--tag", $tag,
+            "--manifest", "delta-out/update-manifest.json",
+            "--out-dir", "delta-out",
+            "--windows-zip", $env:ZIP_NAME
+          )
+          if ($existingManifest) {
+            $pyArgs += "--existing-manifest"
+            $pyArgs += $existingManifest
+          }
+          $pyArgs += $prevArgs
+
+          python @pyArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Attach Windows zip, delta patch and manifest to Release (if tag specified)
+        if: ${{ github.event.inputs.release_tag != '' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.event.inputs.release_tag }}"
+          $uploadFiles = @($env:ZIP_NAME)
+          Get-ChildItem -Path delta-out -File | ForEach-Object { $uploadFiles += $_.FullName }
+          gh release upload "$tag" @uploadFiles --clobber

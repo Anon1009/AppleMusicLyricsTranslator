@@ -11,6 +11,7 @@ final class AppContainer: ObservableObject {
     let coordinator: LyricsCoordinator
     let panelController = FloatingLyricsPanelController()
     let settingsVM = SettingsViewModel()
+    let updater = AppUpdater()
 
     private var settingsWindow: NSWindow?
     private var settingsTabCancellable: AnyCancellable?
@@ -108,7 +109,7 @@ final class AppContainer: ObservableObject {
             return
         }
 
-        let view = SettingsView(settings: settings, coordinator: coordinator, vm: settingsVM)
+        let view = SettingsView(settings: settings, coordinator: coordinator, vm: settingsVM, updater: updater)
         let hosting = NSHostingController(rootView: view)
         let window = NSWindow(contentViewController: hosting)
         window.title = settingsVM.currentPaneTitle
@@ -180,6 +181,7 @@ struct AppleMusicLyricsTranslatorApp: App {
             MenuBarView(
                 coordinator: container.coordinator,
                 settings: container.settings,
+                updater: container.updater,
                 onOpenSettings: {
                     container.openSettingsWindow()
                 }

@@ -38,6 +38,7 @@ struct SettingsView: View {
     @ObservedObject var settings: AppSettings
     let coordinator: LyricsCoordinator
     @ObservedObject var vm: SettingsViewModel
+    @ObservedObject var updater: AppUpdater
 
     var body: some View {
         TabView(selection: $vm.selectedTab) {
@@ -211,6 +212,53 @@ struct SettingsView: View {
                 Text("提示：直接拖拽浮窗任意位置可移动，拖拽四边或四角可自由调整尺寸并自动适配歌词行数；点击某句歌词可直接跳转播放进度。")
                     .font(.caption)
                     .foregroundColor(.secondary)
+            }
+
+            Section("软件更新") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("当前版本：v\(updater.currentVersion)")
+                        switch updater.state {
+                        case .idle:
+                            Text("支持从 GitHub Releases 自动拉取增量补丁并原地替换重启")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        case .checking:
+                            Text("正在检查 GitHub 最新版本…")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        case .upToDate(let ver):
+                            Text("已是最新版本 v\(ver)")
+                                .font(.caption)
+                                .foregroundColor(.green)
+                        case .available(let plan):
+                            Text("发现新版本 v\(plan.remoteVersion)（\(plan.summaryBadge)）")
+                                .font(.caption)
+                                .foregroundColor(.accentColor)
+                        case .working(let msg):
+                            Text(msg)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        case .error(let msg):
+                            Text(msg)
+                                .font(.caption)
+                                .foregroundColor(.red)
+                        }
+                    }
+                    Spacer()
+                    if case .available = updater.state {
+                        Button("立即增量更新") {
+                            updater.installAvailableUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(updater.isBusy)
+                    } else {
+                        Button(updater.isBusy ? "处理中…" : "检查更新") {
+                            updater.checkForUpdates()
+                        }
+                        .disabled(updater.isBusy)
+                    }
+                }
             }
         }
         .formStyle(.grouped)

@@ -14,17 +14,20 @@ public sealed class TrayIconManager : IDisposable
     private readonly AppSettings _settings;
     private readonly LyricsCoordinator _coordinator;
     private readonly Action _onOpenSettings;
+    private readonly Action _onCheckUpdates;
     private readonly Action _onQuit;
 
     public TrayIconManager(
         AppSettings settings,
         LyricsCoordinator coordinator,
         Action onOpenSettings,
+        Action onCheckUpdates,
         Action onQuit)
     {
         _settings = settings;
         _coordinator = coordinator;
         _onOpenSettings = onOpenSettings;
+        _onCheckUpdates = onCheckUpdates;
         _onQuit = onQuit;
 
         var (icon, owned) = LoadTrayIcon();
@@ -144,6 +147,10 @@ public sealed class TrayIconManager : IDisposable
         var settingsItem = new Forms.ToolStripMenuItem("设置 / 搜词…");
         settingsItem.Click += (_, _) => InvokeOnUi(_onOpenSettings);
         menu.Items.Add(settingsItem);
+
+        var updateItem = new Forms.ToolStripMenuItem("检查增量更新…");
+        updateItem.Click += (_, _) => InvokeOnUi(_onCheckUpdates);
+        menu.Items.Add(updateItem);
 
         var quitItem = new Forms.ToolStripMenuItem("退出");
         quitItem.Click += (_, _) => InvokeOnUi(_onQuit);
