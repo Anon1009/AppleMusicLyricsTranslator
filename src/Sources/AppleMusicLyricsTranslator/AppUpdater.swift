@@ -102,7 +102,7 @@ final class AppUpdater: ObservableObject {
     @Published var state: State = .idle
 
     var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.1"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.2"
     }
 
     var isBusy: Bool {
@@ -153,7 +153,7 @@ final class AppUpdater: ObservableObject {
     private static func makeRequest(_ url: URL, timeout: TimeInterval) -> URLRequest {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.assumesHTTP3Capable = false
-        req.setValue("AppleMusicLyricsTranslator/\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.1")", forHTTPHeaderField: "User-Agent")
+        req.setValue("AppleMusicLyricsTranslator/\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.2")", forHTTPHeaderField: "User-Agent")
         return req
     }
 
