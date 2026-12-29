@@ -184,8 +184,6 @@ remote_ver = str(m.get("version", ""))
 remote_tag = str(m.get("tag", f"v{remote_ver}"))
 target_sha = str(mac.get("targetSha256", "")).lower()
 icon_sha = str(mac.get("iconSha256", "")).lower()
-plist_ver = str(mac.get("plistVersion", remote_ver))
-plist_build = str(mac.get("plistBuild", "1"))
 full_asset = str(mac.get("fullAsset", ""))
 full_sha = str(mac.get("fullSha256", "")).lower()
 full_size = int(mac.get("fullSize", 0) or 0)
@@ -196,27 +194,30 @@ delta_asset = ""
 delta_sha = ""
 delta_fmt = ""
 delta_size = 0
+reuse_icon = False
 
 if not up_to_date:
-    icon_ok = (not icon_sha) or (local_icon_sha.lower() == icon_sha)
-    if icon_ok:
-        for d in mac.get("deltas") or []:
-            if str(d.get("fromSha256", "")).lower() == local_bin_sha.lower():
-                fmt = str(d.get("format", ""))
-                if fmt in ("bsdiff40", "gzdelta-v1"):
-                    mode = "delta"
-                    delta_asset = str(d.get("asset", ""))
-                    delta_sha = str(d.get("sha256", "")).lower()
-                    delta_fmt = fmt
-                    delta_size = int(d.get("size", 0) or 0)
-                    break
+    for d in mac.get("deltas") or []:
+        if not local_bin_sha or str(d.get("fromSha256", "")).lower() != local_bin_sha.lower():
+            continue
+        fmt = str(d.get("format", ""))
+        if fmt not in ("bundle-v1+bsdiff40", "bundle-v1+gzdelta-v1"):
+            continue
+        reuse_icon = d.get("reuseIcon") is True
+        if reuse_icon and (not icon_sha or local_icon_sha.lower() != icon_sha):
+            continue
+        mode = "delta"
+        delta_asset = str(d.get("asset", ""))
+        delta_sha = str(d.get("sha256", "")).lower()
+        delta_fmt = fmt
+        delta_size = int(d.get("size", 0) or 0)
+        break
 
 vals = {
     "REMOTE_VER": remote_ver,
     "REMOTE_TAG": remote_tag,
     "TARGET_SHA": target_sha,
-    "PLIST_VER": plist_ver,
-    "PLIST_BUILD": plist_build,
+    "REUSE_ICON": "1" if reuse_icon else "0",
     "FULL_ASSET": full_asset,
     "FULL_SHA": full_sha,
     "FULL_SIZE": str(full_size),
@@ -313,47 +314,44 @@ with open(old_path, "rb") as old_f, gzip.open(delta_path, "rb") as gz, open(out_
 PY
 }
 
+verify_staged_app() {
+  local bin="$STAGED_APP/Contents/MacOS/AppleMusicLyricsTranslator"
+  local sha
+  [[ -x "$bin" ]] || return 1
+  sha="$(shasum -a 256 "$bin" | awk '{print $1}')" || return 1
+  [[ -n "$TARGET_SHA" && "$sha" == "$TARGET_SHA" ]] || return 1
+  /usr/bin/codesign --verify --deep --strict "$STAGED_APP"
+}
+
 stage_delta() {
-  local patch_file="$TMP_DIR/$DELTA_ASSET"
-  echo "正在下载增量补丁: $DELTA_ASSET ..."
-  if ! curl_fetch "$RELEASE_DL_URL/$DELTA_ASSET" "$patch_file" 10 120 1; then
-    echo "增量补丁下载失败，将回退完整包。" >&2
-    return 1
-  fi
-  local got_patch_sha
-  got_patch_sha="$(shasum -a 256 "$patch_file" | awk '{print $1}')"
-  if [[ -n "$DELTA_SHA" && "$got_patch_sha" != "$DELTA_SHA" ]]; then
-    echo "增量包校验失败，将回退完整包。" >&2
-    return 1
-  fi
-
-  ditto "$APP_PATH" "$STAGED_APP"
+  # Called inside "if !", where Bash disables errexit. Check every operation.
+  local patch_file="$TMP_DIR/delta.zip"
+  local unpack="$TMP_DIR/delta"
   local staged_bin="$STAGED_APP/Contents/MacOS/AppleMusicLyricsTranslator"
-  local patched_bin="$TMP_DIR/AppleMusicLyricsTranslator.patched"
+  local got_patch_sha
+  echo "正在下载增量补丁: $DELTA_ASSET ..."
+  curl_fetch "$RELEASE_DL_URL/$DELTA_ASSET" "$patch_file" 10 120 1 || return 1
+  got_patch_sha="$(shasum -a 256 "$patch_file" | awk '{print $1}')" || return 1
+  [[ -n "$DELTA_SHA" && "$got_patch_sha" == "$DELTA_SHA" ]] || return 1
+  [[ "$(shasum -a 256 "$BIN_PATH" | awk '{print $1}')" == "$LOCAL_BIN_SHA" ]] || return 1
 
-  if [[ "$DELTA_FMT" == "bsdiff40" ]]; then
-    /usr/bin/bspatch "$BIN_PATH" "$patched_bin" "$patch_file"
-  elif [[ "$DELTA_FMT" == "gzdelta-v1" ]]; then
-    apply_gzdelta "$BIN_PATH" "$patch_file" "$patched_bin"
-  else
-    return 1
+  mkdir "$unpack" || return 1
+  ditto -x -k "$patch_file" "$unpack" || return 1
+  mv "$unpack/AppleMusicLyricsTranslator.app" "$STAGED_APP" || return 1
+  mkdir -p "$STAGED_APP/Contents/MacOS" || return 1
+  if [[ "$REUSE_ICON" == "1" ]]; then
+    mkdir -p "$STAGED_APP/Contents/Resources" || return 1
+    cp "$ICON_PATH" "$STAGED_APP/Contents/Resources/AppIcon.icns" || return 1
   fi
-
-  local got_bin_sha
-  got_bin_sha="$(shasum -a 256 "$patched_bin" | awk '{print $1}')"
-  if [[ -n "$TARGET_SHA" && "$got_bin_sha" != "$TARGET_SHA" ]]; then
-    echo "增量还原后二进制校验不匹配，将回退完整包。" >&2
-    rm -rf "$STAGED_APP" "$patched_bin"
-    return 1
-  fi
-
-  mv "$patched_bin" "$staged_bin"
-  chmod +x "$staged_bin"
-  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $PLIST_VER" "$STAGED_APP/Contents/Info.plist" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $PLIST_BUILD" "$STAGED_APP/Contents/Info.plist" 2>/dev/null || true
-  xattr -cr "$STAGED_APP" 2>/dev/null || true
-  codesign --force --deep --sign - "$STAGED_APP" >/dev/null 2>&1 || true
-  return 0
+  case "$DELTA_FMT" in
+    bundle-v1+bsdiff40)
+      /usr/bin/bspatch "$BIN_PATH" "$staged_bin" "$unpack/binary.patch" || return 1 ;;
+    bundle-v1+gzdelta-v1)
+      apply_gzdelta "$BIN_PATH" "$unpack/binary.patch" "$staged_bin" || return 1 ;;
+    *) return 1 ;;
+  esac
+  chmod 755 "$staged_bin" || return 1
+  verify_staged_app
 }
 
 stage_full() {
@@ -361,12 +359,12 @@ stage_full() {
     echo "更新清单缺少完整包文件名，无法继续。" >&2
     exit 1
   fi
-  local zip_file="$TMP_DIR/$FULL_ASSET"
+  local zip_file="$TMP_DIR/full.zip"
   echo "正在下载完整包: $FULL_ASSET ..."
   curl_fetch "$RELEASE_DL_URL/$FULL_ASSET" "$zip_file" 10 180 1
   local got_zip_sha
   got_zip_sha="$(shasum -a 256 "$zip_file" | awk '{print $1}')"
-  if [[ -n "$FULL_SHA" && "$got_zip_sha" != "$FULL_SHA" ]]; then
+  if [[ -z "$FULL_SHA" || "$got_zip_sha" != "$FULL_SHA" ]]; then
     echo "完整包 SHA-256 校验失败，已中止更新。" >&2
     exit 1
   fi
@@ -381,12 +379,15 @@ stage_full() {
   fi
   rm -rf "$STAGED_APP"
   mv "$extracted_app" "$STAGED_APP"
-  xattr -cr "$STAGED_APP" 2>/dev/null || true
-  codesign --force --deep --sign - "$STAGED_APP" >/dev/null 2>&1 || true
+  if ! verify_staged_app; then
+    echo "完整包可执行文件或签名校验失败，已中止更新。" >&2
+    exit 1
+  fi
 }
 
 if [[ "$MODE" == "delta" ]]; then
   if ! stage_delta; then
+    echo "增量更新失败，将回退完整包。" >&2
     stage_full
   fi
 else

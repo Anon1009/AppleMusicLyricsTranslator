@@ -31,6 +31,21 @@ curl -fsSL https://raw.githubusercontent.com/Anon1009/AppleMusicLyricsTranslator
 irm https://raw.githubusercontent.com/Anon1009/AppleMusicLyricsTranslator/main/scripts/update-windows.ps1 | iex
 ```
 
+### 发布 macOS 增量包
+
+用 `src/build_app.sh` 构建并签名后，将 `AppleMusicLyricsTranslator.app` 放在完整 ZIP 的根目录。使用已发布的原始 ZIP 作为增量基准，例如：
+
+```bash
+python3 scripts/build_release_manifest.py --tag v1.4.2 \
+  --macos-zip AppleMusicLyricsTranslator-macOS-v1.4.2.zip \
+  --macos-prev v1.4.1=AppleMusicLyricsTranslator-macOS-v1.4.1.zip \
+  --manifest dist/update-manifest.json --out-dir dist
+```
+
+上传完整 ZIP、清单和清单中列出的 `*.delta.zip`。补丁携带原始签名、plist 和资源，仅复用哈希一致的图标。大于或等于完整包 85% 的补丁会被省略。旧版更新器会选择完整包，旧版安装时若改写了签名，下一次升级可能还需下载一次完整包。
+
+在 macOS 上运行 `python3 -B -m unittest discover -s tests -v` 可测试 Swift 和命令行更新器。测试使用临时应用副本，不会安装或启动应用。
+
 ## 核心特性
 
 - **多源歌词与逐字流光**：支持 Apple Music 官方 TTML、AMLL 社区逐字库、网易云音乐、QQ 音乐与 LRCLIB 多源匹配，支持手动搜词、粘贴 LRC、快捷键微调时间轴与导出校准后的双语 LRC 文件。

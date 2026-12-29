@@ -3,7 +3,7 @@
 Build or merge update-manifest.json and binary delta patches for GitHub Releases.
 
 Supports:
-  - macOS: generates bsdiff40 (.bspatch) when `bsdiff` is available, otherwise gzdelta-v1 (.gzdelta)
+  - macOS: bundles a bsdiff40 or gzdelta-v1 patch with the signed app resources
   - Windows: generates gzdelta-v1 (.gzdelta)
   - Merging macOS and Windows sections into an existing update-manifest.json
 """
@@ -11,7 +11,9 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
+import hashlib
 import json
 import os
 import plistlib
@@ -20,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
@@ -38,13 +40,31 @@ def extract_single_member(zip_path: str, suffix: str, dest_dir: str) -> str:
     raise FileNotFoundError(f"Could not find *{suffix} inside {zip_path}")
 
 
-def read_macos_plist_from_zip(zip_path: str) -> Dict[str, Any]:
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for name in zf.namelist():
-            if name.endswith("Contents/Info.plist"):
-                with zf.open(name) as f:
-                    return plistlib.load(f)
-    return {}
+APP_ROOT = "AppleMusicLyricsTranslator.app/"
+MAC_BIN = APP_ROOT + "Contents/MacOS/AppleMusicLyricsTranslator"
+MAC_ICON = APP_ROOT + "Contents/Resources/AppIcon.icns"
+
+
+def icon_hash(zf: zipfile.ZipFile) -> str:
+    return hashlib.sha256(zf.read(MAC_ICON)).hexdigest() if MAC_ICON in zf.namelist() else ""
+
+
+def write_bundle_delta(full_zip: str, output: str, patch: str, reuse_icon: bool) -> None:
+    # Preserve the exact signed plist, resource seal, and other bundle files.
+    # Omit only files the client can reconstruct verbatim and AppleDouble ._* sidecars.
+    with zipfile.ZipFile(full_zip) as source, zipfile.ZipFile(output, "w") as delta:
+        delta.write(patch, "binary.patch")
+        for entry in source.infolist():
+            name = entry.filename
+            if (
+                not name.startswith(APP_ROOT)
+                or name == MAC_BIN
+                or (reuse_icon and name == MAC_ICON)
+                or os.path.basename(name).startswith("._")
+            ):
+                continue
+            with source.open(entry) as src, delta.open(copy.copy(entry), "w") as dst:
+                shutil.copyfileobj(src, dst)
 
 
 def build_macos_section(
@@ -56,15 +76,13 @@ def build_macos_section(
 ) -> Dict[str, Any]:
     version = tag.lstrip("v")
     with tempfile.TemporaryDirectory() as tmp:
-        new_bin = extract_single_member(full_zip, "Contents/MacOS/AppleMusicLyricsTranslator", tmp)
-        new_icon: Optional[str] = None
-        try:
-            new_icon = extract_single_member(full_zip, "Contents/Resources/AppIcon.icns", tmp)
-        except FileNotFoundError:
-            pass
-        plist = read_macos_plist_from_zip(full_zip)
+        with zipfile.ZipFile(full_zip) as zf:
+            new_bin = zf.extract(MAC_BIN, tmp)
+            plist = plistlib.loads(zf.read(APP_ROOT + "Contents/Info.plist"))
+            if APP_ROOT + "Contents/_CodeSignature/CodeResources" not in zf.namelist():
+                raise ValueError("Missing _CodeSignature/CodeResources; sign the macOS app before packaging")
+            icon_sha = icon_hash(zf)
         target_sha = gzdelta.sha256_file(new_bin)
-        icon_sha = gzdelta.sha256_file(new_icon) if new_icon else ""
 
         deltas: List[Dict[str, Any]] = []
         bsdiff_bin = shutil.which("bsdiff") if prefer_bsdiff else None
@@ -77,20 +95,22 @@ def build_macos_section(
             prev_ver = prev_tag.lstrip("v")
             prev_dir = os.path.join(tmp, f"prev_{idx}")
             os.makedirs(prev_dir, exist_ok=True)
-            old_bin = extract_single_member(prev_zip, "Contents/MacOS/AppleMusicLyricsTranslator", prev_dir)
+            with zipfile.ZipFile(prev_zip) as zf:
+                old_bin = zf.extract(MAC_BIN, prev_dir)
+                reuse_icon = bool(icon_sha) and icon_hash(zf) == icon_sha
             old_sha = gzdelta.sha256_file(old_bin)
 
+            binary_patch = os.path.join(prev_dir, "binary.patch")
             if bsdiff_bin:
-                asset_name = f"AppleMusicLyricsTranslator-macOS-{prev_tag}-to-{tag}.bspatch"
-                patch_path = os.path.join(out_dir, asset_name)
-                subprocess.run([bsdiff_bin, old_bin, new_bin, patch_path], check=True)
-                fmt = "bsdiff40"
+                subprocess.run([bsdiff_bin, old_bin, new_bin, binary_patch], check=True)
+                fmt = "bundle-v1+bsdiff40"
             else:
-                asset_name = f"AppleMusicLyricsTranslator-macOS-{prev_tag}-to-{tag}.gzdelta"
-                patch_path = os.path.join(out_dir, asset_name)
-                gzdelta.generate_delta(old_bin, new_bin, patch_path)
-                fmt = "gzdelta-v1"
+                gzdelta.generate_delta(old_bin, new_bin, binary_patch)
+                fmt = "bundle-v1+gzdelta-v1"
 
+            asset_name = f"AppleMusicLyricsTranslator-macOS-{prev_tag}-to-{tag}.delta.zip"
+            patch_path = os.path.join(out_dir, asset_name)
+            write_bundle_delta(full_zip, patch_path, binary_patch, reuse_icon)
             patch_size = os.path.getsize(patch_path)
             full_size = os.path.getsize(full_zip)
             # Only publish delta if it actually saves bandwidth (< 85% of full zip)
@@ -99,6 +119,7 @@ def build_macos_section(
                     {
                         "fromVersion": prev_ver,
                         "fromSha256": old_sha,
+                        "reuseIcon": reuse_icon,
                         "asset": asset_name,
                         "sha256": gzdelta.sha256_file(patch_path),
                         "size": patch_size,

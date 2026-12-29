@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import CFNetwork
 import CryptoKit
+import Combine
 
 struct UpdateManifest: Decodable, Sendable {
     let version: String
@@ -12,8 +13,6 @@ struct UpdateManifest: Decodable, Sendable {
     struct PlatformSection: Decodable, Sendable {
         let targetSha256: String?
         let iconSha256: String?
-        let plistVersion: String?
-        let plistBuild: String?
         let fullAsset: String
         let fullSha256: String?
         let fullSize: Int64?
@@ -23,6 +22,7 @@ struct UpdateManifest: Decodable, Sendable {
     struct DeltaEntry: Decodable, Sendable {
         let fromVersion: String?
         let fromSha256: String
+        let reuseIcon: Bool?
         let asset: String
         let sha256: String?
         let size: Int64?
@@ -42,8 +42,32 @@ struct UpdatePlan: Equatable, Sendable {
     let fullSha256: String
     let fullSize: Int64
     let targetSha256: String
-    let plistVersion: String
-    let plistBuild: String
+    let fromSha256: String
+    let reuseIcon: Bool
+
+    static func make(mac: UpdateManifest.PlatformSection, version: String, tag: String?,
+                     localVersion: String, binaryHash: String, iconHash: String) -> UpdatePlan? {
+        let target = (mac.targetSha256 ?? "").lowercased()
+        if (!target.isEmpty && binaryHash == target) || (!version.isEmpty && version == localVersion) {
+            return nil
+        }
+
+        // Legacy binary-only patches lack the exact signed plist and resource seal.
+        let icon = (mac.iconSha256 ?? "").lowercased()
+        let delta = mac.deltas?.first { entry in
+            !binaryHash.isEmpty && entry.fromSha256.lowercased() == binaryHash &&
+            (entry.format == "bundle-v1+bsdiff40" || entry.format == "bundle-v1+gzdelta-v1") &&
+            (entry.reuseIcon != true || (!icon.isEmpty && iconHash == icon))
+        }
+        return UpdatePlan(
+            remoteVersion: version, remoteTag: tag ?? "v\(version)",
+            isDelta: delta != nil, deltaFormat: delta?.format ?? "", deltaAsset: delta?.asset ?? "",
+            deltaSha256: (delta?.sha256 ?? "").lowercased(), deltaSize: delta?.size ?? 0,
+            fullAsset: mac.fullAsset, fullSha256: (mac.fullSha256 ?? "").lowercased(),
+            fullSize: mac.fullSize ?? 0, targetSha256: target, fromSha256: binaryHash,
+            reuseIcon: delta?.reuseIcon == true
+        )
+    }
 
     var summaryBadge: String {
         if isDelta && deltaSize > 0 {
@@ -171,43 +195,17 @@ final class AppUpdater: ObservableObject {
                     self.state = .error("更新清单缺少 macOS 配置")
                     return
                 }
-                let remoteVer = manifest.version
-                let remoteTag = manifest.tag ?? "v\(remoteVer)"
-                let targetSha = (mac.targetSha256 ?? "").lowercased()
-                let iconSha = (mac.iconSha256 ?? "").lowercased()
-
                 let binURL = appURL.appendingPathComponent("Contents/MacOS/AppleMusicLyricsTranslator")
                 let iconURL = appURL.appendingPathComponent("Contents/Resources/AppIcon.icns")
                 let localBinSha = (try? await Task.detached(priority: .utility) { try Self.sha256Hex(of: binURL) }.value) ?? ""
                 let localIconSha = (try? await Task.detached(priority: .utility) { try Self.sha256Hex(of: iconURL) }.value) ?? ""
 
-                let isSame = (!targetSha.isEmpty && localBinSha == targetSha) || (!remoteVer.isEmpty && remoteVer == localVer)
-                if isSame {
-                    self.state = .upToDate(remoteVer)
-                    return
+                if let plan = UpdatePlan.make(mac: mac, version: manifest.version, tag: manifest.tag,
+                                              localVersion: localVer, binaryHash: localBinSha, iconHash: localIconSha) {
+                    self.state = .available(plan)
+                } else {
+                    self.state = .upToDate(manifest.version)
                 }
-
-                let iconMatches = iconSha.isEmpty || localIconSha == iconSha
-                let matchedDelta = iconMatches ? mac.deltas?.first(where: {
-                    $0.fromSha256.lowercased() == localBinSha && ($0.format == "bsdiff40" || $0.format == "gzdelta-v1")
-                }) : nil
-
-                let plan = UpdatePlan(
-                    remoteVersion: remoteVer,
-                    remoteTag: remoteTag,
-                    isDelta: matchedDelta != nil,
-                    deltaFormat: matchedDelta?.format ?? "",
-                    deltaAsset: matchedDelta?.asset ?? "",
-                    deltaSha256: (matchedDelta?.sha256 ?? "").lowercased(),
-                    deltaSize: matchedDelta?.size ?? 0,
-                    fullAsset: mac.fullAsset,
-                    fullSha256: (mac.fullSha256 ?? "").lowercased(),
-                    fullSize: mac.fullSize ?? 0,
-                    targetSha256: targetSha,
-                    plistVersion: mac.plistVersion ?? remoteVer,
-                    plistBuild: mac.plistBuild ?? "1"
-                )
-                self.state = .available(plan)
             } catch {
                 self.state = .error(Self.formatNetworkError(error))
             }
@@ -251,7 +249,7 @@ final class AppUpdater: ObservableObject {
                 var deltaSucceeded = false
                 if plan.isDelta && !plan.deltaAsset.isEmpty {
                     do {
-                        let patchURL = tmpDir.appendingPathComponent(plan.deltaAsset)
+                        let patchURL = tmpDir.appendingPathComponent("delta.zip")
                         try await downloadFile(from: URL(string: "\(releaseBase)/\(plan.deltaAsset)")!, to: patchURL)
                         self.state = .working("正在校验并应用增量补丁…")
                         let ok = try await Task.detached(priority: .userInitiated) {
@@ -272,7 +270,7 @@ final class AppUpdater: ObservableObject {
 
                 if !deltaSucceeded {
                     self.state = .working("正在下载完整包 (\(UpdatePlan.formatBytes(plan.fullSize)))…")
-                    let zipURL = tmpDir.appendingPathComponent(plan.fullAsset)
+                    let zipURL = tmpDir.appendingPathComponent("full.zip")
                     try await downloadFile(from: URL(string: "\(releaseBase)/\(plan.fullAsset)")!, to: zipURL)
                     self.state = .working("正在解压并校验完整包…")
                     try await Task.detached(priority: .userInitiated) {
@@ -330,69 +328,72 @@ final class AppUpdater: ObservableObject {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = args
-        proc.standardOutput = Pipe()
-        proc.standardError = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         try proc.run()
         proc.waitUntilExit()
         return proc.terminationStatus
     }
 
-    nonisolated private static func stageDeltaApp(
+    nonisolated private static func verifyStagedApp(_ app: URL, targetSha256: String) throws {
+        let bin = app.appendingPathComponent("Contents/MacOS/AppleMusicLyricsTranslator")
+        guard FileManager.default.isExecutableFile(atPath: bin.path),
+              try sha256Hex(of: bin) == targetSha256 else {
+            throw NSError(domain: "AppUpdater", code: 5, userInfo: [NSLocalizedDescriptionKey: "应用可执行文件 SHA-256 校验失败"])
+        }
+        guard try runProcess("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path]) == 0 else {
+            throw NSError(domain: "AppUpdater", code: 6, userInfo: [NSLocalizedDescriptionKey: "应用签名校验失败"])
+        }
+    }
+
+    nonisolated static func stageDeltaApp(
         currentApp: URL,
         patchURL: URL,
         stagedApp: URL,
         tmpDir: URL,
         plan: UpdatePlan
     ) throws -> Bool {
-        if !plan.deltaSha256.isEmpty {
-            let gotPatchSha = try sha256Hex(of: patchURL)
-            guard gotPatchSha == plan.deltaSha256 else { return false }
-        }
-
-        let dittoStatus = try runProcess("/usr/bin/ditto", [currentApp.path, stagedApp.path])
-        guard dittoStatus == 0 else { return false }
-
         let oldBin = currentApp.appendingPathComponent("Contents/MacOS/AppleMusicLyricsTranslator")
-        let patchedBin = tmpDir.appendingPathComponent("AppleMusicLyricsTranslator.patched")
+        guard try sha256Hex(of: patchURL) == plan.deltaSha256,
+              try sha256Hex(of: oldBin) == plan.fromSha256 else { return false }
 
-        if plan.deltaFormat == "bsdiff40" {
-            let st = try runProcess("/usr/bin/bspatch", [oldBin.path, patchedBin.path, patchURL.path])
-            guard st == 0 else { return false }
-        } else if plan.deltaFormat == "gzdelta-v1" {
-            try applyGzDelta(oldBin: oldBin, deltaURL: patchURL, outBin: patchedBin)
-        } else {
+        // Assemble from a clean directory so removed resources cannot survive an upgrade.
+        let fm = FileManager.default
+        let unpack = tmpDir.appendingPathComponent("delta", isDirectory: true)
+        try fm.createDirectory(at: unpack, withIntermediateDirectories: false)
+        guard try runProcess("/usr/bin/ditto", ["-x", "-k", patchURL.path, unpack.path]) == 0 else { return false }
+        let patch = unpack.appendingPathComponent("binary.patch")
+        let app = unpack.appendingPathComponent("AppleMusicLyricsTranslator.app", isDirectory: true)
+        let bin = app.appendingPathComponent("Contents/MacOS/AppleMusicLyricsTranslator")
+        try fm.createDirectory(at: bin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if plan.reuseIcon {
+            let path = "Contents/Resources/AppIcon.icns"
+            let icon = app.appendingPathComponent(path)
+            try fm.createDirectory(at: icon.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: currentApp.appendingPathComponent(path), to: icon)
+        }
+        switch plan.deltaFormat {
+        case "bundle-v1+bsdiff40":
+            guard try runProcess("/usr/bin/bspatch", [oldBin.path, bin.path, patch.path]) == 0 else { return false }
+        case "bundle-v1+gzdelta-v1":
+            try applyGzDelta(oldBin: oldBin, deltaURL: patch, outBin: bin)
+        default:
             return false
         }
-
-        if !plan.targetSha256.isEmpty {
-            let gotBinSha = try sha256Hex(of: patchedBin)
-            guard gotBinSha == plan.targetSha256 else { return false }
-        }
-
-        let stagedBin = stagedApp.appendingPathComponent("Contents/MacOS/AppleMusicLyricsTranslator")
-        try? FileManager.default.removeItem(at: stagedBin)
-        try FileManager.default.moveItem(at: patchedBin, to: stagedBin)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stagedBin.path)
-
-        let plistPath = stagedApp.appendingPathComponent("Contents/Info.plist").path
-        _ = try? runProcess("/usr/libexec/PlistBuddy", ["-c", "Set :CFBundleShortVersionString \(plan.plistVersion)", plistPath])
-        _ = try? runProcess("/usr/libexec/PlistBuddy", ["-c", "Set :CFBundleVersion \(plan.plistBuild)", plistPath])
-        _ = try? runProcess("/usr/bin/xattr", ["-cr", stagedApp.path])
-        _ = try? runProcess("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", stagedApp.path])
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+        try verifyStagedApp(app, targetSha256: plan.targetSha256)
+        try fm.moveItem(at: app, to: stagedApp)
         return true
     }
 
-    nonisolated private static func stageFullApp(
+    nonisolated static func stageFullApp(
         zipURL: URL,
         stagedApp: URL,
         tmpDir: URL,
         plan: UpdatePlan
     ) throws {
-        if !plan.fullSha256.isEmpty {
-            let gotZipSha = try sha256Hex(of: zipURL)
-            guard gotZipSha == plan.fullSha256 else {
-                throw NSError(domain: "AppUpdater", code: 2, userInfo: [NSLocalizedDescriptionKey: "完整包 SHA-256 校验失败"])
-            }
+        guard try sha256Hex(of: zipURL) == plan.fullSha256 else {
+            throw NSError(domain: "AppUpdater", code: 2, userInfo: [NSLocalizedDescriptionKey: "完整包 SHA-256 校验失败"])
         }
         let unpackDir = tmpDir.appendingPathComponent("unpack", isDirectory: true)
         try FileManager.default.createDirectory(at: unpackDir, withIntermediateDirectories: true)
@@ -404,10 +405,8 @@ final class AppUpdater: ObservableObject {
         guard FileManager.default.fileExists(atPath: extracted.path) else {
             throw NSError(domain: "AppUpdater", code: 4, userInfo: [NSLocalizedDescriptionKey: "压缩包缺少 .app 目录"])
         }
-        try? FileManager.default.removeItem(at: stagedApp)
+        try verifyStagedApp(extracted, targetSha256: plan.targetSha256)
         try FileManager.default.moveItem(at: extracted, to: stagedApp)
-        _ = try? runProcess("/usr/bin/xattr", ["-cr", stagedApp.path])
-        _ = try? runProcess("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", stagedApp.path])
     }
 
     nonisolated private static func applyGzDelta(oldBin: URL, deltaURL: URL, outBin: URL) throws {
@@ -445,7 +444,7 @@ final class AppUpdater: ObservableObject {
         guard header.prefix(8) == Data("GZDLTA01".utf8) else {
             throw NSError(domain: "AppUpdater", code: 11, userInfo: [NSLocalizedDescriptionKey: "无效的 gzdelta 文件头"])
         }
-        let expectedSize = header.subdata(in: 8..<16).withUnsafeBytes { $0.load(as: UInt64.self) }
+        let expectedSize = header.subdata(in: 8..<16).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
         var written: UInt64 = 0
 
         while true {
@@ -454,8 +453,8 @@ final class AppUpdater: ObservableObject {
                 break
             } else if opByte == 1 {
                 let meta = try readExact(12)
-                let oldOff = meta.subdata(in: 0..<8).withUnsafeBytes { $0.load(as: UInt64.self) }
-                let length = meta.subdata(in: 8..<12).withUnsafeBytes { $0.load(as: UInt32.self) }
+                let oldOff = meta.subdata(in: 0..<8).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+                let length = meta.subdata(in: 8..<12).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
                 try oldHandle.seek(toOffset: oldOff)
                 var rem = Int(length)
                 while rem > 0 {
@@ -469,7 +468,7 @@ final class AppUpdater: ObservableObject {
                 }
             } else if opByte == 2 {
                 let meta = try readExact(4)
-                let length = meta.withUnsafeBytes { $0.load(as: UInt32.self) }
+                let length = meta.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
                 var rem = Int(length)
                 while rem > 0 {
                     let chunk = try readExact(min(rem, 1_048_576))
