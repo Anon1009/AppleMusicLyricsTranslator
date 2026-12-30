@@ -188,7 +188,13 @@ full_asset = str(mac.get("fullAsset", ""))
 full_sha = str(mac.get("fullSha256", "")).lower()
 full_size = int(mac.get("fullSize", 0) or 0)
 
-up_to_date = (target_sha and local_bin_sha.lower() == target_sha) or (remote_ver and local_ver == remote_ver)
+def version_parts(value):
+    parts = value.split(".")
+    if not 1 <= len(parts) <= 3 or not all(x.isascii() and x.isdigit() for x in parts):
+        raise SystemExit("无法识别更新版本号")
+    return tuple(map(int, parts)) + (0,) * (3 - len(parts))
+
+up_to_date = version_parts(remote_ver) <= version_parts(local_ver) or (target_sha and local_bin_sha.lower() == target_sha)
 mode = "none" if up_to_date else "full"
 delta_asset = ""
 delta_sha = ""
@@ -235,7 +241,7 @@ PY
 source "$PLAN_FILE"
 
 if [[ "$MODE" == "none" ]]; then
-  echo "当前已是最新版本 v${REMOTE_VER}，无需更新。"
+  echo "本机 v${LOCAL_VER} 无需更新。"
   exit 0
 fi
 
@@ -411,7 +417,6 @@ rm -rf "$BACKUP_APP"
 
 if mv "$APP_PATH" "$BACKUP_APP"; then
   if mv "$STAGED_APP" "$APP_PATH"; then
-    rm -rf "$BACKUP_APP"
     touch "$APP_PATH"
   else
     echo "替换失败，正在回滚到旧版本..." >&2
@@ -425,6 +430,11 @@ fi
 
 echo "已成功更新至 v${REMOTE_VER}！"
 if (( NO_RELAUNCH == 0 )) && (( WAS_RUNNING == 1 )); then
-  open "$APP_PATH"
+  if ! open "$APP_PATH"; then
+    mv "$APP_PATH" "$STAGED_APP" && mv "$BACKUP_APP" "$APP_PATH" && open "$APP_PATH"
+    exit 1
+  fi
   echo "已重新启动 AppleMusicLyricsTranslator。"
 fi
+
+rm -rf "$BACKUP_APP"

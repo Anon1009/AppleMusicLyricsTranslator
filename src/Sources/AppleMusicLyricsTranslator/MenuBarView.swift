@@ -149,7 +149,7 @@ struct MenuBarView: View {
 
             // Actions
             HStack {
-                Button("AI 重译") {
+                Button(coordinator.lines.isEmpty ? "重新搜词" : "AI 重译") {
                     coordinator.retranslateCurrentTrack()
                 }
                 .disabled(coordinator.track.isEmpty)

@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Combine
+import CryptoKit
 
 @MainActor
 final class LyricsCoordinator: ObservableObject {
@@ -10,7 +11,12 @@ final class LyricsCoordinator: ObservableObject {
     @Published private(set) var activeInterlude: LyricInterlude? = nil
     @Published private(set) var isSynced: Bool = false
     @Published private(set) var songLanguage: SongLanguage = .other
-    @Published private(set) var status: LyricsStatus = .waitingForMusic
+    @Published private var lyricsStatus: LyricsStatus = .waitingForMusic
+    @Published private var permissionMessage: String?
+    var status: LyricsStatus {
+        get { permissionMessage.map(LyricsStatus.permissionDenied) ?? lyricsStatus }
+        set { lyricsStatus = newValue }
+    }
     @Published private(set) var hasManualOverride: Bool = false
     @Published var timeOffset: TimeInterval = 0.0
 
@@ -51,16 +57,19 @@ final class LyricsCoordinator: ObservableObject {
 
         musicMonitor.$upcomingTracks
             .sink { [weak self] upcoming in
-                guard let self, !upcoming.isEmpty else { return }
+                guard let self else { return }
+                if upcoming.isEmpty {
+                    self.prefetchTask?.cancel()
+                    self.prefetchedBatchSignature = ""
+                    return
+                }
                 self.prefetchUpcomingTracks(upcoming)
             }
             .store(in: &cancellables)
 
         musicMonitor.$permissionErrorMessage
             .sink { [weak self] msg in
-                if let msg {
-                    self?.status = .permissionDenied(msg)
-                }
+                self?.permissionMessage = msg
             }
             .store(in: &cancellables)
 
@@ -78,34 +87,35 @@ final class LyricsCoordinator: ObservableObject {
                     let currentMode = self.settings.readingMode
                     guard currentMode != self.lastReadingMode else { return }
                     self.lastReadingMode = currentMode
-                    if currentMode != .none, self.songLanguage == .japanese, !self.lines.isEmpty {
-                        let filled = self.fillReadingsIfNeeded(self.lines, language: .japanese, mode: currentMode)
-                        if filled != self.lines {
-                            self.lines = filled
-                        }
-                    }
+                    self.scheduleReadings()
                 }
             }
             .store(in: &cancellables)
     }
 
-    private func fillReadingsIfNeeded(
-        _ input: [LyricLine],
-        language: SongLanguage,
-        mode: ReadingMode? = nil
-    ) -> [LyricLine] {
-        guard language == .japanese else { return input }
-        let activeMode = mode ?? settings.readingMode
-        switch activeMode {
-        case .none:
-            return input
-        case .kana:
-            return LRCParser.fillMissingJapaneseReadings(in: input, includeKana: true, includeRomaji: false)
-        case .romaji:
-            return LRCParser.fillMissingJapaneseReadings(in: input, includeKana: false, includeRomaji: true)
-        case .both:
-            return LRCParser.fillMissingJapaneseReadings(in: input, includeKana: true, includeRomaji: true)
+    private var readingTask: Task<Void, Never>?
+
+    private func scheduleReadings() {
+        readingTask?.cancel()
+        let mode = settings.readingMode
+        guard songLanguage == .japanese, mode != .none, !lines.isEmpty else { return }
+        let generation = pipelineGeneration
+        let snapshot = lines
+        readingTask = Task { [weak self] in
+            let filled = await Self.readings(snapshot, mode: mode)
+            guard let self, !Task.isCancelled, generation == self.pipelineGeneration,
+                  self.lines.count == filled.count else { return }
+            var updated = self.lines
+            for i in updated.indices {
+                if updated[i].kana == nil { updated[i].kana = filled[i].kana }
+                if updated[i].romaji == nil { updated[i].romaji = filled[i].romaji }
+            }
+            if updated != self.lines { self.lines = updated }
         }
+    }
+
+    nonisolated private static func readings(_ lines: [LyricLine], mode: ReadingMode) async -> [LyricLine] {
+        LRCParser.fillMissingJapaneseReadings(in: lines, includeKana: mode != .romaji, includeRomaji: mode != .kana)
     }
 
     func adjustOffset(by delta: TimeInterval) {
@@ -154,8 +164,7 @@ final class LyricsCoordinator: ObservableObject {
             )
             startTranslationPipeline(track: track, fetched: fetched, forceRetranslate: true)
         } else {
-            loadedTrackKey = ""
-            loadLyrics(for: track, forceRetranslate: true)
+            loadLyrics(for: track, forceRetranslate: false, refresh: true)
         }
     }
 
@@ -235,12 +244,31 @@ final class LyricsCoordinator: ObservableObject {
         loadLyrics(for: track, forceRetranslate: false)
     }
 
+    func clearCaches() async {
+        prefetchTask?.cancel()
+        amllUpgradeTask?.cancel()
+        activeFetchTask?.cancel()
+        activeLoadTask?.cancel()
+        fetchGeneration &+= 1
+        pipelineGeneration &+= 1
+        prefetchedLyricsMap.removeAll()
+        prefetchedLyricsOrder.removeAll()
+        prefetchedBatchSignature = ""
+        if lines.isEmpty {
+            if !track.isEmpty { status = .notFound("缓存已清空，请重新搜词") }
+        } else if case .translating = lyricsStatus {
+            status = .ready(source: currentSource, isSynced: isSynced, language: songLanguage, builtInTranslation: false)
+        }
+        await LyricsCache.shared.clearAll()
+    }
+
     func reloadCurrentTrackLyrics() {
         guard !track.isEmpty else { return }
         prefetchedLyricsMap.removeAll()
         prefetchedLyricsOrder.removeAll()
         prefetchedBatchSignature = ""
-        loadLyrics(for: track, forceRetranslate: false)
+        prefetchTask?.cancel()
+        loadLyrics(for: track, forceRetranslate: false, refresh: true)
     }
 
     private func persistCurrentTrackPrefs() {
@@ -248,20 +276,17 @@ final class LyricsCoordinator: ObservableObject {
         currentTrackPrefs.timeOffset = timeOffset
         let prefsToSave = currentTrackPrefs
         let key = track.trackKey
+        let legacy = track.legacyKey
         Task {
-            await LyricsCache.shared.saveTrackPreferences(prefsToSave, trackKey: key)
+            await LyricsCache.shared.saveTrackPreferences(prefsToSave, trackKey: key, legacyKey: legacy)
         }
     }
 
     private func handleTrackUpdate(_ newTrack: TrackInfo) {
+        let previousEmbedded = track.embeddedLyrics
         if track != newTrack {
             track = newTrack
         }
-        if let permError = musicMonitor.permissionErrorMessage {
-            status = .permissionDenied(permError)
-            return
-        }
-
         guard newTrack.isRunning, !newTrack.isEmpty else {
             activeFetchTask?.cancel()
             activeLoadTask?.cancel()
@@ -283,17 +308,22 @@ final class LyricsCoordinator: ObservableObject {
         }
 
         if newTrack.trackKey != loadedTrackKey {
-            loadedTrackKey = newTrack.trackKey
             loadLyrics(for: newTrack, forceRetranslate: false)
-        } else if !newTrack.embeddedLyrics.isEmpty,
-                  currentRawLyrics.isEmpty,
-                  case .notFound = status {
-            // Local Apple Music file embedded lyrics arrived from AppleScript poll after instant playerInfo notification
-            loadLyrics(for: newTrack, forceRetranslate: false)
+        } else if previousEmbedded != newTrack.embeddedLyrics, !newTrack.embeddedLyrics.isEmpty, !hasManualOverride,
+                  newTrack.embeddedLyrics != currentRawLyrics,
+                  (currentRawLyrics.isEmpty || LRCParser.parse(newTrack.embeddedLyrics).isSynced) {
+            loadLyrics(for: newTrack, forceRetranslate: false, refresh: true)
         }
     }
 
-    private func loadLyrics(for track: TrackInfo, forceRetranslate: Bool) {
+    private func cacheKey(_ key: String) -> String {
+        [key, settings.preferredLyricsSource.rawValue, String(settings.preferBuiltInTranslation),
+         Data(SHA256.hash(data: Data(settings.appleMusicMediaUserToken.utf8))).base64EncodedString()].joined(separator: "|")
+    }
+
+    private func loadLyrics(for track: TrackInfo, forceRetranslate: Bool, refresh: Bool = false) {
+        loadedTrackKey = track.trackKey
+        currentTrackPrefs = TrackPreferences()
         activeFetchTask?.cancel()
         activeLoadTask?.cancel()
         amllUpgradeTask?.cancel()
@@ -312,6 +342,7 @@ final class LyricsCoordinator: ObservableObject {
         status = .fetchingLyrics
 
         let targetKey = track.trackKey
+        let memoryKey = cacheKey(targetKey)
         let preferredSource = settings.preferredLyricsSource
         let preferBuiltIn = settings.preferBuiltInTranslation
         let appleMusicToken = settings.appleMusicMediaUserToken
@@ -323,12 +354,9 @@ final class LyricsCoordinator: ObservableObject {
             apiKey: settings.apiKey
         )
 
-        // 0ms synchronous fast path: render prefetched lyrics immediately on the same RunLoop turn
-        // before even touching disk for TrackPreferences.
-        let instantPreloaded = forceRetranslate ? nil : prefetchedLyricsMap[targetKey]
-        if let instantPreloaded {
-            self.startTranslationPipeline(track: track, fetched: instantPreloaded, forceRetranslate: false)
-        }
+        // Check manual overrides before starting any work on prefetched lyrics.
+        let bypass = refresh || forceRetranslate || !track.embeddedLyrics.isEmpty
+        let instantPreloaded = bypass ? nil : prefetchedLyricsMap[memoryKey]
 
         @MainActor
         final class StreamDisplayState {
@@ -336,12 +364,13 @@ final class LyricsCoordinator: ObservableObject {
             var source: LyricsSource?
             var hasTrans = false
             var hasWords = false
+            var finished = false
         }
         let streamState = StreamDisplayState()
 
         activeFetchTask = Task { [weak self] in
             guard let self else { return }
-            let prefs = await LyricsCache.shared.loadTrackPreferences(trackKey: targetKey)
+            let prefs = await LyricsCache.shared.loadTrackPreferences(trackKey: targetKey, legacyKey: track.legacyKey)
             if Task.isCancelled || self.loadedTrackKey != targetKey || self.fetchGeneration != currentFetchGen { return }
 
             self.currentTrackPrefs = prefs
@@ -376,18 +405,19 @@ final class LyricsCoordinator: ObservableObject {
                 }
             }
 
-            if instantPreloaded != nil {
+            if let instantPreloaded {
+                self.startTranslationPipeline(track: track, fetched: instantPreloaded, forceRetranslate: false)
                 return
             }
 
-            if !forceRetranslate,
+            if !bypass,
                let diskCached = await LyricsCache.shared.loadFetched(
-                   trackKey: targetKey,
+                   trackKey: memoryKey,
                    preferredSource: preferredSource,
                    hasAppleMusicToken: hasAMToken
                ) {
                 if Task.isCancelled || self.loadedTrackKey != targetKey || self.fetchGeneration != currentFetchGen { return }
-                self.rememberPrefetched(diskCached, forKey: targetKey)
+                self.rememberPrefetched(diskCached, forKey: memoryKey)
                 self.startTranslationPipeline(track: track, fetched: diskCached, forceRetranslate: false)
                 return
             }
@@ -395,7 +425,7 @@ final class LyricsCoordinator: ObservableObject {
             guard let fetched = await LyricsFetcher.fetchBestLyricsStreaming(
                 for: track,
                 preferredSource: preferredSource,
-                providerConfig: providerConfig,
+                providerConfig: self.settings.translationScope == .manualOnly ? nil : providerConfig,
                 appleMusicMediaUserToken: appleMusicToken,
                 preferBuiltInTranslation: preferBuiltIn,
                 onIntermediate: { [weak self] early in
@@ -403,7 +433,7 @@ final class LyricsCoordinator: ObservableObject {
                         guard let self,
                               self.loadedTrackKey == targetKey,
                               self.fetchGeneration == currentFetchGen,
-                              !self.hasManualOverride else { return }
+                              !streamState.finished, !self.hasManualOverride else { return }
                         let earlyWords = early.lines.contains { !($0.words?.isEmpty ?? true) }
                         if streamState.rawText != nil && streamState.hasWords && !earlyWords { return }
                         streamState.rawText = early.rawText
@@ -423,17 +453,20 @@ final class LyricsCoordinator: ObservableObject {
                 return
             }
             if Task.isCancelled || self.loadedTrackKey != targetKey || self.fetchGeneration != currentFetchGen { return }
-            self.rememberPrefetched(fetched, forKey: targetKey)
+            self.rememberPrefetched(fetched, forKey: memoryKey)
             await LyricsCache.shared.saveFetched(
                 fetched,
-                trackKey: targetKey,
+                trackKey: memoryKey,
                 preferredSource: preferredSource,
                 hasAppleMusicToken: hasAMToken
             )
             if Task.isCancelled || self.loadedTrackKey != targetKey || self.fetchGeneration != currentFetchGen { return }
 
+            streamState.finished = true
             let finalWords = fetched.lines.contains { !($0.words?.isEmpty ?? true) }
-            let alreadyDisplayedSame = streamState.rawText == fetched.rawText
+            let alreadyDisplayedSame = self.currentTranslatedRawLyrics == fetched.translatedRawText
+                && self.currentRomajiRawLyrics == fetched.romajiRawText
+                && streamState.rawText == fetched.rawText
                 && streamState.source == fetched.source
                 && streamState.hasTrans == fetched.hasBuiltInTranslation
                 && streamState.hasWords == finalWords
@@ -457,7 +490,7 @@ final class LyricsCoordinator: ObservableObject {
     private func prefetchUpcomingTracks(_ upcomingList: [TrackInfo]) {
         let filtered = upcomingList.filter { !$0.trackKey.isEmpty && $0.trackKey != loadedTrackKey }
         guard !filtered.isEmpty else { return }
-        let signature = filtered.map(\.trackKey).joined(separator: "||")
+        let signature = cacheKey(filtered.map(\.trackKey).joined(separator: "||"))
         guard signature != prefetchedBatchSignature else { return }
         prefetchedBatchSignature = signature
         prefetchTask?.cancel()
@@ -473,30 +506,32 @@ final class LyricsCoordinator: ObservableObject {
             apiKey: settings.apiKey
         )
 
+        let memoryKeys = filtered.map { cacheKey($0.trackKey) }
         prefetchTask = Task(priority: .utility) { [weak self] in
-            for upcoming in filtered {
+            for (upcoming, memoryKey) in zip(filtered, memoryKeys) {
                 if Task.isCancelled { return }
                 let targetKey = upcoming.trackKey
                 guard let self else { return }
-                if self.prefetchedLyricsMap[targetKey] != nil {
+                guard memoryKey == self.cacheKey(targetKey) else { return }
+                if self.prefetchedLyricsMap[memoryKey] != nil {
                     continue
                 }
 
                 // Warm memory from disk cache if already fetched previously
                 if let diskHit = await LyricsCache.shared.loadFetched(
-                    trackKey: targetKey,
+                    trackKey: memoryKey,
                     preferredSource: preferredSource,
                     hasAppleMusicToken: hasAMToken
                 ) {
                     if Task.isCancelled { return }
-                    self.rememberPrefetched(diskHit, forKey: targetKey)
+                    self.rememberPrefetched(diskHit, forKey: memoryKey)
                     continue
                 }
 
                 guard var fetched = await LyricsFetcher.fetchBestLyrics(
                     for: upcoming,
                     preferredSource: preferredSource,
-                    providerConfig: providerConfig,
+                    providerConfig: self.settings.translationScope == .manualOnly ? nil : providerConfig,
                     appleMusicMediaUserToken: appleMusicToken,
                     preferBuiltInTranslation: preferBuiltIn
                 ) else { continue }
@@ -511,34 +546,67 @@ final class LyricsCoordinator: ObservableObject {
                     fetched = upgraded
                 }
 
-                self.rememberPrefetched(fetched, forKey: targetKey)
+                guard !Task.isCancelled else { return }
+                self.rememberPrefetched(fetched, forKey: memoryKey)
                 await LyricsCache.shared.saveFetched(
                     fetched,
-                    trackKey: targetKey,
+                    trackKey: memoryKey,
                     preferredSource: preferredSource,
                     hasAppleMusicToken: hasAMToken
                 )
 
                 let detectedLanguage = LRCParser.detectLanguage(lines: fetched.lines)
-                if preferBuiltIn && fetched.hasBuiltInTranslation && detectedLanguage.needsTranslation {
+                if preferBuiltIn && fetched.lines.allSatisfy({ $0.hasTranslation }) && detectedLanguage.needsTranslation {
                     continue
                 }
                 guard self.shouldRunAITranslation(for: detectedLanguage, forceRetranslate: false) else {
                     continue
                 }
 
-                let rawHash = await LyricsCache.shared.hashText("\(detectedLanguage.rawValue)|\(fetched.rawText)")
-                if await LyricsCache.shared.load(trackKey: targetKey, rawHash: rawHash) != nil {
+                let rawHash = await LyricsCache.shared.hashText("\(detectedLanguage.rawValue)|\(fetched.rawText)|\(fetched.translatedRawText ?? "")|\(providerConfig.model)|\(providerConfig.baseURL)|\(self.settings.preferBuiltInTranslation)")
+                let legacyRawHash = await LyricsCache.shared.hashText("\(detectedLanguage.rawValue)|\(fetched.rawText)")
+                if await LyricsCache.shared.load(
+                    trackKey: targetKey,
+                    rawHash: rawHash,
+                    legacyTrackKey: upcoming.legacyKey,
+                    legacyRawHash: legacyRawHash
+                ) != nil {
                     continue
                 }
 
-                // Wait for any active track AI translation to finish first so prefetch never competes for LLM rate limits
+                // Skip background prefetch LLM calls if API key is missing for providers that require one.
+                if providerConfig.preset.requiresAPIKey &&
+                    providerConfig.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    continue
+                }
+
+                // Wait for any active track fetch/AI translation to finish first so prefetch never competes for LLM rate limits
+                if let activeFetch = self.activeFetchTask {
+                    await activeFetch.value
+                }
                 if let activeTask = self.activeLoadTask {
                     await activeTask.value
                 }
-                if Task.isCancelled { return }
+                guard !Task.isCancelled, self.shouldRunAITranslation(for: detectedLanguage, forceRetranslate: false) else { return }
 
-                let prepared = self.fillReadingsIfNeeded(fetched.lines, language: detectedLanguage)
+                let contentKey = LyricsTranslator.contentCacheKey(trackKey: targetKey, language: detectedLanguage, config: providerConfig)
+                var prepared = fetched.lines
+                if let cachedMap = await LyricsCache.shared.loadContentTranslations(forContentKey: contentKey) {
+                    prepared = LyricsTranslator.applyReusableTranslations(cachedMap, to: prepared).lines
+                }
+                if prepared.allSatisfy({ $0.hasTranslation }) {
+                    let entry = CachedTrackLyrics(
+                        trackKey: targetKey,
+                        rawLyricsHash: rawHash,
+                        source: fetched.source,
+                        isSynced: fetched.isSynced,
+                        language: detectedLanguage,
+                        lines: prepared,
+                        updatedAt: Date()
+                    )
+                    await LyricsCache.shared.save(entry, contentKey: contentKey)
+                    continue
+                }
 
                 if let translated = try? await LyricsTranslator.translateLines(
                     prepared,
@@ -546,6 +614,7 @@ final class LyricsCoordinator: ObservableObject {
                     artist: upcoming.artist,
                     language: detectedLanguage,
                     priorityLineIndex: 0,
+                    preserveExisting: true,
                     config: providerConfig,
                     onProgress: { _ in },
                     onPartialUpdate: { _ in }
@@ -559,7 +628,7 @@ final class LyricsCoordinator: ObservableObject {
                         lines: translated,
                         updatedAt: Date()
                     )
-                    await LyricsCache.shared.save(entry)
+                    await LyricsCache.shared.save(entry, contentKey: contentKey)
                 }
             }
         }
@@ -578,13 +647,20 @@ final class LyricsCoordinator: ObservableObject {
     }
 
     private func startTranslationPipeline(track: TrackInfo, fetched: FetchedLyrics, forceRetranslate: Bool) {
+        let carriedTranslations: [String: String] = (!forceRetranslate && self.loadedTrackKey == track.trackKey)
+            ? LyricsTranslator.extractReusableTranslations(from: self.lines)
+            : [:]
+
         activeLoadTask?.cancel()
         amllUpgradeTask?.cancel()
         pipelineGeneration &+= 1
         let currentPipeGen = pipelineGeneration
         let targetKey = track.trackKey
+        let memoryKey = cacheKey(targetKey)
         let detectedLanguage = LRCParser.detectLanguage(lines: fetched.lines)
-        let preparedLines = fillReadingsIfNeeded(fetched.lines, language: detectedLanguage)
+        let carryResult = LyricsTranslator.applyReusableTranslations(carriedTranslations, to: fetched.lines)
+        let preparedLines = carryResult.lines
+        let carriedAnyTranslation = carryResult.filledCount > 0
         let hasWordTiming = preparedLines.contains { !($0.words?.isEmpty ?? true) }
 
         self.currentRawLyrics = fetched.rawText
@@ -595,6 +671,7 @@ final class LyricsCoordinator: ObservableObject {
         self.isSynced = fetched.isSynced
         self.songLanguage = detectedLanguage
         self.lines = preparedLines
+        scheduleReadings()
         self.updateActiveLine(position: musicMonitor.interpolatedPosition)
 
         // Non-blocking background AMLL syllable upgrade: show lyrics immediately, then seamlessly
@@ -611,10 +688,10 @@ final class LyricsCoordinator: ObservableObject {
                       !self.hasManualOverride else {
                     return
                 }
-                self.rememberPrefetched(upgraded, forKey: targetKey)
+                self.rememberPrefetched(upgraded, forKey: memoryKey)
                 await LyricsCache.shared.saveFetched(
                     upgraded,
-                    trackKey: targetKey,
+                    trackKey: memoryKey,
                     preferredSource: preferredSource,
                     hasAppleMusicToken: hasAMToken
                 )
@@ -629,15 +706,39 @@ final class LyricsCoordinator: ObservableObject {
         }
 
         // Use built-in Chinese translation immediately (0 latency, 0 token) if enabled
+        let allNonCreditTranslated = preparedLines
+            .filter { !LRCParser.isCreditLine($0.original) }
+            .allSatisfy { $0.hasTranslation }
+        let anyTranslated = preparedLines.contains { $0.hasTranslation }
         if !forceRetranslate,
            settings.preferBuiltInTranslation,
-           fetched.hasBuiltInTranslation,
+           !carriedAnyTranslation,
+           allNonCreditTranslated,
+           anyTranslated,
            detectedLanguage.needsTranslation {
             self.status = .ready(
                 source: fetched.source,
                 isSynced: fetched.isSynced,
                 language: detectedLanguage,
                 builtInTranslation: true,
+                hasWordTiming: hasWordTiming
+            )
+            return
+        }
+
+        // If all lines already have carried-over translations from a prior plain-LRC / TTML pass
+        // on the same track, finish immediately with 0 additional AI calls.
+        if !forceRetranslate,
+           carriedAnyTranslation,
+           allNonCreditTranslated,
+           anyTranslated,
+           detectedLanguage.needsTranslation {
+            self.status = .ready(
+                source: fetched.source,
+                isSynced: fetched.isSynced,
+                language: detectedLanguage,
+                builtInTranslation: fetched.hasBuiltInTranslation,
+                ai: !fetched.hasBuiltInTranslation,
                 hasWordTiming: hasWordTiming
             )
             return
@@ -664,24 +765,33 @@ final class LyricsCoordinator: ObservableObject {
 
         activeLoadTask = Task { [weak self] in
             guard let self else { return }
-            let rawHash = await LyricsCache.shared.hashText("\(detectedLanguage.rawValue)|\(fetched.rawText)")
+            let rawHash = await LyricsCache.shared.hashText("\(detectedLanguage.rawValue)|\(fetched.rawText)|\(fetched.translatedRawText ?? "")|\(providerConfig.model)|\(providerConfig.baseURL)|\(self.settings.preferBuiltInTranslation)")
+            let legacyRawHash = await LyricsCache.shared.hashText("\(detectedLanguage.rawValue)|\(fetched.rawText)")
+            let contentKey = LyricsTranslator.contentCacheKey(trackKey: targetKey, language: detectedLanguage, config: providerConfig)
 
             if !forceRetranslate,
-               let cached = await LyricsCache.shared.load(trackKey: targetKey, rawHash: rawHash),
+               let cached = await LyricsCache.shared.load(
+                   trackKey: targetKey,
+                   rawHash: rawHash,
+                   legacyTrackKey: track.legacyKey,
+                   legacyRawHash: legacyRawHash
+               ),
                cached.lines.count == fetched.lines.count {
                 if !Task.isCancelled && self.loadedTrackKey == targetKey && self.pipelineGeneration == currentPipeGen {
-                    var restored = self.fillReadingsIfNeeded(cached.lines, language: detectedLanguage)
+                    var restored = preparedLines
                     for i in restored.indices where i < preparedLines.count {
-                        if restored[i].words == nil { restored[i].words = preparedLines[i].words }
-                        if restored[i].lineDuration == nil { restored[i].lineDuration = preparedLines[i].lineDuration }
+                        restored[i].translation = cached.lines[i].translation
+                        restored[i].kana = cached.lines[i].kana ?? restored[i].kana
+                        restored[i].romaji = cached.lines[i].romaji ?? restored[i].romaji
                     }
                     let restoredHasWords = restored.contains { !($0.words?.isEmpty ?? true) }
                     self.lines = restored
+                    self.scheduleReadings()
                     self.status = .ready(
                         source: fetched.source,
                         isSynced: fetched.isSynced,
                         language: detectedLanguage,
-                        builtInTranslation: false,
+                        builtInTranslation: false, ai: true,
                         hasWordTiming: restoredHasWords
                     )
                     self.updateActiveLine(position: self.musicMonitor.interpolatedPosition)
@@ -689,22 +799,78 @@ final class LyricsCoordinator: ObservableObject {
                 return
             }
 
+            // Secondary content-normalized cache lookup: reuses AI translations across LRC -> TTML / AMLL
+            // upgrades on the same track even when timestamps or XML markup changed.
+            var linesForTranslation = preparedLines
+            var reusedFromContentCache = false
+            if !forceRetranslate,
+               let contentMap = await LyricsCache.shared.loadContentTranslations(forContentKey: contentKey) {
+                let merged = LyricsTranslator.applyReusableTranslations(contentMap, to: linesForTranslation)
+                if merged.filledCount > 0 {
+                    linesForTranslation = merged.lines
+                    reusedFromContentCache = true
+                    if !Task.isCancelled && self.loadedTrackKey == targetKey && self.pipelineGeneration == currentPipeGen {
+                        self.lines = linesForTranslation
+                        self.scheduleReadings()
+                    }
+                }
+                let nonCreditDone = linesForTranslation
+                    .filter { !LRCParser.isCreditLine($0.original) }
+                    .allSatisfy { $0.hasTranslation }
+                if nonCreditDone && linesForTranslation.contains(where: { $0.hasTranslation }) {
+                    if !Task.isCancelled && self.loadedTrackKey == targetKey && self.pipelineGeneration == currentPipeGen {
+                        let restoredHasWords = linesForTranslation.contains { !($0.words?.isEmpty ?? true) }
+                        self.status = .ready(
+                            source: fetched.source,
+                            isSynced: fetched.isSynced,
+                            language: detectedLanguage,
+                            builtInTranslation: false, ai: true,
+                            hasWordTiming: restoredHasWords
+                        )
+                        self.updateActiveLine(position: self.musicMonitor.interpolatedPosition)
+                    }
+                    let entry = CachedTrackLyrics(
+                        trackKey: targetKey,
+                        rawLyricsHash: rawHash,
+                        source: fetched.source,
+                        isSynced: fetched.isSynced,
+                        language: detectedLanguage,
+                        lines: linesForTranslation,
+                        updatedAt: Date()
+                    )
+                    await LyricsCache.shared.save(entry, contentKey: contentKey)
+                    return
+                }
+            }
+
             if Task.isCancelled || self.loadedTrackKey != targetKey || self.pipelineGeneration != currentPipeGen { return }
             self.status = .translating(progress: "AI 翻译中…")
 
             do {
+                if !forceRetranslate {
+                    try await Task.sleep(nanoseconds: 200_000_000)
+                    guard self.shouldRunAITranslation(for: detectedLanguage, forceRetranslate: false) else {
+                        self.status = .ready(source: fetched.source, isSynced: fetched.isSynced, language: detectedLanguage,
+                                             builtInTranslation: fetched.hasBuiltInTranslation, hasWordTiming: hasWordTiming)
+                        return
+                    }
+                }
+                let preserveExisting = !forceRetranslate && (self.settings.preferBuiltInTranslation || carriedAnyTranslation || reusedFromContentCache)
                 let translated = try await LyricsTranslator.translateLines(
-                    preparedLines,
+                    linesForTranslation,
                     trackTitle: track.name,
                     artist: track.artist,
                     language: detectedLanguage,
                     priorityLineIndex: priorityIdx,
+                    preserveExisting: preserveExisting,
+                    bypassDedupe: forceRetranslate,
                     config: providerConfig,
                     onProgress: { [weak self] progressText in
                         Task { @MainActor in
                             guard let self,
                                   self.loadedTrackKey == targetKey,
                                   self.pipelineGeneration == currentPipeGen else { return }
+                            guard case .translating = self.lyricsStatus else { return }
                             self.status = .translating(progress: progressText)
                         }
                     },
@@ -713,7 +879,15 @@ final class LyricsCoordinator: ObservableObject {
                             guard let self,
                                   self.loadedTrackKey == targetKey,
                                   self.pipelineGeneration == currentPipeGen else { return }
-                            self.lines = partialLines
+                            if case .ready = self.lyricsStatus { return }
+                            var merged = partialLines
+                            if self.lines.count == merged.count {
+                                for i in merged.indices {
+                                    merged[i].kana = merged[i].kana ?? self.lines[i].kana
+                                    merged[i].romaji = merged[i].romaji ?? self.lines[i].romaji
+                                }
+                            }
+                            self.lines = merged
                         }
                     }
                 )
@@ -721,11 +895,12 @@ final class LyricsCoordinator: ObservableObject {
                 if Task.isCancelled || self.loadedTrackKey != targetKey || self.pipelineGeneration != currentPipeGen { return }
                 let finalHasWords = translated.contains { !($0.words?.isEmpty ?? true) }
                 self.lines = translated
+                self.scheduleReadings()
                 self.status = .ready(
                     source: fetched.source,
                     isSynced: fetched.isSynced,
                     language: detectedLanguage,
-                    builtInTranslation: false,
+                    builtInTranslation: false, ai: true,
                     hasWordTiming: finalHasWords
                 )
                 self.updateActiveLine(position: self.musicMonitor.interpolatedPosition)
@@ -739,7 +914,7 @@ final class LyricsCoordinator: ObservableObject {
                     lines: translated,
                     updatedAt: Date()
                 )
-                await LyricsCache.shared.save(entry)
+                await LyricsCache.shared.save(entry, contentKey: contentKey)
             } catch is CancellationError {
                 return
             } catch {

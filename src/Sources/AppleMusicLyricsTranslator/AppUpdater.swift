@@ -45,8 +45,19 @@ struct UpdatePlan: Equatable, Sendable {
     let fromSha256: String
     let reuseIcon: Bool
 
+    static func components(_ version: String) -> [Int]? {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        let numbers = parts.compactMap { Int($0) }
+        guard (1...3).contains(parts.count), numbers.count == parts.count,
+              parts.allSatisfy({ $0.allSatisfy { $0.isASCII && $0.isNumber } }),
+              numbers.allSatisfy({ $0 >= 0 }) else { return nil }
+        return numbers + Array(repeating: 0, count: 3 - numbers.count)
+    }
+
     static func make(mac: UpdateManifest.PlatformSection, version: String, tag: String?,
                      localVersion: String, binaryHash: String, iconHash: String) -> UpdatePlan? {
+        guard let local = components(localVersion), let remote = components(version),
+              local.lexicographicallyPrecedes(remote) else { return nil }
         let target = (mac.targetSha256 ?? "").lowercased()
         if (!target.isEmpty && binaryHash == target) || (!version.isEmpty && version == localVersion) {
             return nil
@@ -102,7 +113,7 @@ final class AppUpdater: ObservableObject {
     @Published var state: State = .idle
 
     var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.2"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.3"
     }
 
     var isBusy: Bool {
@@ -153,7 +164,7 @@ final class AppUpdater: ObservableObject {
     private static func makeRequest(_ url: URL, timeout: TimeInterval) -> URLRequest {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.assumesHTTP3Capable = false
-        req.setValue("AppleMusicLyricsTranslator/\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.2")", forHTTPHeaderField: "User-Agent")
+        req.setValue("AppleMusicLyricsTranslator/\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.3")", forHTTPHeaderField: "User-Agent")
         return req
     }
 
@@ -185,12 +196,16 @@ final class AppUpdater: ObservableObject {
                 let (data, resp) = try await fetchDataWithFallback(url: manifestURL, timeout: 10)
                 if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
                     if http.statusCode == 404 {
-                        self.state = .upToDate(localVer)
+                        self.state = .error("未找到更新清单，无法确认最新版本")
                         return
                     }
                     throw NSError(domain: "AppUpdater", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "检查更新失败 (HTTP \(http.statusCode))"])
                 }
                 let manifest = try JSONDecoder().decode(UpdateManifest.self, from: data)
+                guard UpdatePlan.components(manifest.version) != nil, UpdatePlan.components(localVer) != nil else {
+                    self.state = .error("无法识别更新版本号")
+                    return
+                }
                 guard let mac = manifest.macos else {
                     self.state = .error("更新清单缺少 macOS 配置")
                     return
@@ -204,7 +219,7 @@ final class AppUpdater: ObservableObject {
                                               localVersion: localVer, binaryHash: localBinSha, iconHash: localIconSha) {
                     self.state = .available(plan)
                 } else {
-                    self.state = .upToDate(manifest.version)
+                    self.state = .upToDate(localVer)
                 }
             } catch {
                 self.state = .error(Self.formatNetworkError(error))
@@ -503,8 +518,14 @@ final class AppUpdater: ObservableObject {
         rm -rf "$BAK"
         if mv "$TARGET" "$BAK"; then
           if mv "$STAGED" "$TARGET"; then
-            rm -rf "$BAK"
             touch "$TARGET"
+            if open "$TARGET"; then
+              rm -rf "$BAK"
+            else
+              mv "$TARGET" "$STAGED" && mv "$BAK" "$TARGET" && open "$TARGET"
+            fi
+            rm -rf "$CLEANUP"
+            exit 0
           else
             mv "$BAK" "$TARGET" || true
           fi

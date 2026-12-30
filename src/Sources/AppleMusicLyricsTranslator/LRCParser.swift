@@ -43,7 +43,7 @@ enum LRCParser {
         "作词", "作曲", "编曲", "制作人", "词：", "曲：", "词 :", "曲 :"
     ]
     private static let lettersCharacterSet = CharacterSet.letters
-    private static let japaneseLocale: CFLocale = Locale(identifier: "ja_JP") as CFLocale
+    private static let japaneseLocale = Locale(identifier: "ja_JP")
 
     private static func stripBOM(_ text: String) -> String {
         text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
@@ -64,6 +64,27 @@ enum LRCParser {
         }
 
         let rawLines = normalized.components(separatedBy: "\n")
+        // Only group rows with explicit roles from our own exporter.
+        if rawLines.contains("[by:AppleMusicLyricsTranslator]"), rawLines.contains("[re:AMLT-roles-v1]") {
+            let rows = rawLines.filter { $0.hasPrefix("[") && $0.dropFirst().first?.isNumber == true }
+            let roles = rawLines.first(where: { $0.hasPrefix("[ve:") }).map { Array($0.dropFirst(4).dropLast()) } ?? []
+            if roles.count == rows.count, roles.first == "o" {
+                var grouped: [LyricLine] = []
+                for (role, row) in zip(roles, rows) {
+                    guard let end = row.firstIndex(of: "]") else { continue }
+                    let text = String(row[row.index(after: end)...])
+                    if role == "o", let parsed = parse(row).lines.first {
+                        grouped.append(LyricLine(id: grouped.count, time: parsed.time, original: text))
+                    } else if !grouped.isEmpty {
+                        let i = grouped.count - 1
+                        if role == "k" { grouped[i].kana = text }
+                        if role == "r" { grouped[i].romaji = text }
+                        if role == "t" { grouped[i].translation = text }
+                    }
+                }
+                if !grouped.isEmpty { return ParsedResult(lines: grouped, isSynced: true) }
+            }
+        }
 
         // Support standalone NetEase YRC / QQ QRC syllable format if passed directly
         let syllableDirect = parseSyllableLyrics(normalized)
@@ -414,6 +435,7 @@ enum LRCParser {
         private var pBegin: TimeInterval?
         private var pEnd: TimeInterval?
         private var pPlainText = ""
+        private var mixedText = ""
         private var pWords: [RawWord] = []
         private var pendingSpaceBetweenWords = ""
         private var pTranslation: String?
@@ -479,6 +501,7 @@ enum LRCParser {
                 pBegin = LRCParser.parseTTMLTimestamp(attributeDict["begin"])
                 pEnd = LRCParser.parseTTMLTimestamp(attributeDict["end"])
                 pPlainText = ""
+                mixedText = ""
                 pWords.removeAll(keepingCapacity: true)
                 pendingSpaceBetweenWords = ""
                 pTranslation = nil
@@ -495,6 +518,7 @@ enum LRCParser {
                 if let receiverIdx = nearestTextReceiverIndex() {
                     spanStack[receiverIdx].text += " "
                 } else {
+                    mixedText += " "
                     pPlainText += " "
                     appendInterWordWhitespaceIfNeeded(" ")
                 }
@@ -542,6 +566,7 @@ enum LRCParser {
 
         private func appendWord(begin: TimeInterval, end: TimeInterval?, text: String) {
             guard !text.isEmpty else { return }
+            mixedText += text
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 appendInterWordWhitespaceIfNeeded(text)
                 return
@@ -566,6 +591,7 @@ enum LRCParser {
             }
 
             // Text directly inside <p> or top-level style wrapper <span>
+            mixedText += string
             pPlainText += string
             appendInterWordWhitespaceIfNeeded(string)
         }
@@ -599,9 +625,9 @@ enum LRCParser {
                         let isZh = lang.hasPrefix("zh") || cleaned.unicodeScalars.contains {
                             (0x4E00...0x9FFF).contains($0.value)
                         }
-                        if pTranslation == nil || (isZh && !pTranslationIsZh) {
+                        if (lang.hasPrefix("zh") || (lang.isEmpty && isZh)) && (pTranslation == nil || (lang.hasPrefix("zh") && !pTranslationIsZh)) {
                             pTranslation = cleaned
-                            pTranslationIsZh = isZh
+                            pTranslationIsZh = lang.hasPrefix("zh")
                         }
                     }
                 case .roman:
@@ -627,7 +653,11 @@ enum LRCParser {
                 let originalText: String
                 let computedEnd: TimeInterval?
 
-                if !pWords.isEmpty {
+                if !pWords.isEmpty && !pPlainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    originalText = mixedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    words = nil
+                    computedEnd = rawEnd
+                } else if !pWords.isEmpty {
                     var built: [LyricWord] = []
                     built.reserveCapacity(pWords.count)
                     var joined = ""
@@ -795,9 +825,7 @@ enum LRCParser {
         }
 
         let contentCount = merged.filter { !isCreditLine($0.original) }.count
-        let denom = max(1, contentCount)
-        let coverage = Double(matchedTransCount) / Double(denom)
-        let hasTranslation = matchedTransCount >= 3 && coverage >= 0.35
+        let hasTranslation = contentCount > 0 && matchedTransCount == contentCount
         return (merged, hasTranslation)
     }
 
@@ -928,7 +956,7 @@ enum LRCParser {
     }
 
     /// Locally transcribes missing Japanese kana (and romaji fallback) via macOS built-in CFStringTokenizer.
-    /// Zero network, zero tokens, <1ms per track; reuses a single tokenizer across all lines and skips
+    /// Reuses a single tokenizer across all lines and skips
     /// tokenizer instantiation completely when no line requires Kanji/Romaji transcription.
     static func fillMissingJapaneseReadings(
         in lines: [LyricLine],
@@ -936,7 +964,7 @@ enum LRCParser {
         includeRomaji: Bool = true
     ) -> [LyricLine] {
         guard !lines.isEmpty, (includeKana || includeRomaji) else { return lines }
-        let locale = japaneseLocale
+        let locale = japaneseLocale as CFLocale
         var output = lines
         var tokenizer: CFStringTokenizer?
 
@@ -1084,34 +1112,41 @@ enum LRCParser {
         if !track.artist.isEmpty { out.append("[ar:\(track.artist)]") }
         if !track.album.isEmpty { out.append("[al:\(track.album)]") }
         out.append("[by:AppleMusicLyricsTranslator]")
+        let header = out.count
+        var roles = ""
         out.append("")
 
         for line in lines {
             let calibrated = max(0, line.time - timeOffset)
             let tag = formatLRCTimestamp(calibrated)
+            roles.append("o")
             out.append("\(tag)\(line.original)")
 
             if isJapaneseTrack && (readingMode == .kana || readingMode == .both),
                let kana = line.kana?.trimmingCharacters(in: .whitespacesAndNewlines),
                !kana.isEmpty, kana != line.original {
+                roles.append("k")
                 out.append("\(tag)\(kana)")
             }
             if (readingMode == .romaji || readingMode == .both),
                let romaji = line.romaji?.trimmingCharacters(in: .whitespacesAndNewlines),
                !romaji.isEmpty {
+                roles.append("r")
                 out.append("\(tag)\(romaji)")
             }
             if includeTranslation,
                let zh = line.translation?.trimmingCharacters(in: .whitespacesAndNewlines),
                !zh.isEmpty {
+                roles.append("t")
                 out.append("\(tag)\(zh)")
             }
         }
+        out.insert(contentsOf: ["[re:AMLT-roles-v1]", "[ve:\(roles)]"], at: header)
         return out.joined(separator: "\n") + "\n"
     }
 
     private static func formatLRCTimestamp(_ seconds: TimeInterval) -> String {
-        let totalCentis = max(0, Int((seconds * 100.0).rounded()))
+        let totalCentis = seconds.isFinite ? Int((min(59999.99, max(0, seconds)) * 100.0).rounded()) : 0
         let mins = totalCentis / 6000
         let secs = (totalCentis % 6000) / 100
         let centis = totalCentis % 100

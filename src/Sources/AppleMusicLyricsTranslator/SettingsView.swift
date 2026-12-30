@@ -106,7 +106,7 @@ struct SettingsView: View {
                 Text("模型提供方")
             } footer: {
                 if settings.providerPreset.requiresAPIKey {
-                    Text("API Key 仅保存在本机当前用户目录（权限 0600），不会上传至第三方。")
+                    Text("密钥按服务和地址分开保存，仅用于对应接口。自定义接口需重新填写密钥。")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -140,7 +140,7 @@ struct SettingsView: View {
                     Spacer()
                     Button("清空缓存") {
                         Task {
-                            await LyricsCache.shared.clearAll()
+                            await coordinator.clearCaches()
                             refreshCacheStats()
                         }
                     }
@@ -278,7 +278,7 @@ struct SettingsView: View {
                 let msg = try await LyricsTranslator.testConnection(config: config)
                 vm.testStatus = msg
             } catch {
-                vm.testStatus = error.localizedDescription
+                vm.testStatus = LyricsTranslator.sanitizeErrorDescription(error.localizedDescription)
             }
             vm.isTesting = false
         }
@@ -304,7 +304,7 @@ struct SettingsView: View {
         Task {
             let stats = await LyricsCache.shared.stats()
             let kb = Double(stats.bytes) / 1024.0
-            vm.cacheSummary = String(format: "%d 首 (%.1f KB)", stats.count, kb)
+            vm.cacheSummary = String(format: "%d 个条目 (%.1f KB)", stats.count, kb)
         }
     }
 }

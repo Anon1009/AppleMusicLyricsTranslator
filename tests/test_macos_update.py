@@ -118,6 +118,8 @@ class Updates(unittest.TestCase):
         self.assertEqual(self.mode("1.0.1", "resigned", mac["iconSha256"]), "full")
         self.assertEqual(self.mode("1.0.1", old, "changed"), "full")
         self.assertEqual(self.mode("1.0.2", "resigned", mac["iconSha256"]), "none")
+        self.assertEqual(self.mode("1.0.3", "newer", mac["iconSha256"]), "none")
+        self.assertEqual(self.mode("1.0.10", "newer", mac["iconSha256"]), "none")
         mac["deltas"][0]["format"] = "gzdelta-v1"
         self.manifest.write_text(json.dumps({"version": "1.0.2", "macos": mac}))
         self.assertEqual(self.mode("1.0.1", old, mac["iconSha256"]), "full")

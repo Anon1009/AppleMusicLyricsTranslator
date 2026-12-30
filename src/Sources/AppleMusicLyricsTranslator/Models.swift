@@ -48,6 +48,13 @@ struct TrackInfo: Equatable {
     }
 
     var trackKey: String {
+        guard !isEmpty else { return "" }
+        if player == .appleMusic && !appleMusicTrackId.isEmpty { return "am:" + appleMusicTrackId }
+        if player == .qqMusic { return "qq:" + legacyKey }
+        return [player.rawValue, legacyKey, album.lowercased(), String(duration.rounded())].joined(separator: "||")
+    }
+
+    var legacyKey: String {
         "\(artist.lowercased().trimmingCharacters(in: .whitespacesAndNewlines))||\(name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines))"
     }
 
@@ -92,6 +99,7 @@ struct LyricLine: Identifiable, Codable, Equatable {
     var kana: String?
     var romaji: String?
     var translation: String?
+    var hasTranslation: Bool { !(translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
 }
 
 enum SongLanguage: String, Codable, Equatable {
@@ -183,7 +191,7 @@ enum LyricsStatus: Equatable {
     case waitingForMusic
     case fetchingLyrics
     case translating(progress: String)
-    case ready(source: LyricsSource, isSynced: Bool, language: SongLanguage, builtInTranslation: Bool, hasWordTiming: Bool = false)
+    case ready(source: LyricsSource, isSynced: Bool, language: SongLanguage, builtInTranslation: Bool, ai: Bool = false, hasWordTiming: Bool = false)
     case notFound(String)
     case permissionDenied(String)
     case error(String)
@@ -194,12 +202,12 @@ enum LyricsStatus: Equatable {
         case .waitingForMusic: return "等待 Apple Music 播放"
         case .fetchingLyrics: return "正在匹配歌词…"
         case .translating(let progress): return progress
-        case .ready(let source, let isSynced, let language, let builtInTranslation, let hasWordTiming):
+        case .ready(let source, let isSynced, let language, let builtInTranslation, let ai, let hasWordTiming):
             let syncTag = hasWordTiming ? "逐字" : (isSynced ? "同步" : "纯文本")
             let transTag: String
-            if !language.needsTranslation {
+            if !ai && !builtInTranslation {
                 transTag = "\(language.rawValue)原文"
-            } else if builtInTranslation {
+            } else if builtInTranslation && !ai {
                 transTag = "\(language.rawValue)·自带译文"
             } else {
                 transTag = "\(language.rawValue)·AI 翻译"
@@ -285,19 +293,52 @@ enum PreferredLyricsSource: String, CaseIterable, Identifiable, Codable {
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
-    private var lastSavedAPIKey: String = ""
+    private var keys: [String: String] = [:]
+
+    static func serviceIdentifier(preset: LLMProviderPreset, baseURL: String) -> String? {
+        guard let url = URL(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = url.host?.lowercased(), !host.isEmpty, url.user == nil, url.password == nil else { return nil }
+        return "\(preset.rawValue)|\(scheme)://\(host):\(url.port ?? (scheme == "https" ? 443 : 80))"
+    }
+
+    static func isOfficialDefaultEndpoint(preset: LLMProviderPreset, baseURL: String) -> Bool {
+        guard preset != .customOpenAI, preset.requiresAPIKey else { return false }
+        let clean = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let official = preset.defaultBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let u1 = URL(string: clean), let u2 = URL(string: official) else { return false }
+        let s1 = u1.scheme?.lowercased()
+        let s2 = u2.scheme?.lowercased()
+        let h1 = u1.host?.lowercased()
+        let h2 = u2.host?.lowercased()
+        let p1 = u1.port ?? (s1 == "https" ? 443 : 80)
+        let p2 = u2.port ?? (s2 == "https" ? 443 : 80)
+        return s1 == s2 && h1 == h2 && p1 == p2 && u1.path == u2.path
+            && u1.user == nil && u1.password == nil && u1.query == nil && u1.fragment == nil
+    }
+
+    private var service: String? {
+        Self.serviceIdentifier(preset: providerPreset, baseURL: apiBaseURL)
+    }
     private var lastSavedAppleMusicToken: String = ""
 
     @AppStorage("providerPreset") var providerPresetRaw: String = LLMProviderPreset.gemini.rawValue
     @AppStorage("apiBaseURL") var apiBaseURL: String = LLMProviderPreset.gemini.defaultBaseURL
     @AppStorage("modelName") var modelName: String = LLMProviderPreset.gemini.defaultModel
 
-    @Published var apiKey: String = "" {
-        didSet {
-            guard apiKey != lastSavedAPIKey else { return }
-            if CredentialsStore.saveAPIKey(apiKey) {
-                lastSavedAPIKey = apiKey
-            }
+    var apiKey: String {
+        get {
+            guard let service else { return "" }
+            if let key = keys[service] { return key }
+            let key = CredentialsStore.loadAPIKey(for: service) ?? ""
+            keys[service] = key
+            return key
+        }
+        set {
+            guard let service else { return }
+            objectWillChange.send()
+            keys[service] = newValue
+            CredentialsStore.saveAPIKey(newValue, for: service)
         }
     }
 
@@ -326,17 +367,12 @@ final class AppSettings: ObservableObject {
     @AppStorage("backgroundOpacity") var backgroundOpacity: Double = 0.72
 
     private init() {
-        // Migrate legacy API key from UserDefaults (v1.0.0) into owner-only (0600) credentials file
-        let defaults = UserDefaults.standard
-        if let legacyKey = defaults.string(forKey: "apiKey"), !legacyKey.isEmpty {
-            if CredentialsStore.saveAPIKey(legacyKey) {
-                defaults.removeObject(forKey: "apiKey")
-                self.lastSavedAPIKey = legacyKey
-            }
-            self.apiKey = legacyKey
-        } else if let storedKey = CredentialsStore.loadAPIKey() {
-            self.lastSavedAPIKey = storedKey
-            self.apiKey = storedKey
+        // Safely migrate a legacy unscoped key ONLY when the saved endpoint exactly matches
+        // the active preset's official default URL; custom endpoints still require re-entry.
+        if Self.isOfficialDefaultEndpoint(preset: providerPreset, baseURL: apiBaseURL),
+           let svc = service,
+           let migrated = CredentialsStore.migrateLegacyAPIKeyIfNeeded(to: svc) {
+            self.keys[svc] = migrated
         }
         if let storedMut = CredentialsStore.loadAppleMusicMediaUserToken() {
             self.lastSavedAppleMusicToken = storedMut

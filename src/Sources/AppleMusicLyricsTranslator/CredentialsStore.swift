@@ -7,6 +7,7 @@ enum CredentialsStore {
     private static let ioLock = NSLock()
 
     private struct Payload: Codable {
+        var keys: [String: String]?
         var apiKey: String?
         var appleMusicMediaUserToken: String?
     }
@@ -20,8 +21,8 @@ enum CredentialsStore {
         rootDir.appendingPathComponent("credentials.json")
     }
 
-    private static func loadPayloadLocked() -> Payload {
-        guard let data = try? Data(contentsOf: fileURL),
+    private static func loadPayloadLocked(from url: URL) -> Payload {
+        guard let data = try? Data(contentsOf: url),
               let payload = try? JSONDecoder().decode(Payload.self, from: data) else {
             return Payload(apiKey: nil, appleMusicMediaUserToken: nil)
         }
@@ -89,17 +90,18 @@ enum CredentialsStore {
     }
 
     @discardableResult
-    private static func savePayloadLocked(_ payload: Payload) -> Bool {
+    private static func savePayloadLocked(_ payload: Payload, to destination: URL) -> Bool {
         let fm = FileManager.default
         let cleanKey = payload.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanMut = payload.appleMusicMediaUserToken?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = Payload(
+            keys: payload.keys,
             apiKey: (cleanKey?.isEmpty == false) ? cleanKey : nil,
             appleMusicMediaUserToken: (cleanMut?.isEmpty == false) ? cleanMut : nil
         )
-        if normalized.apiKey == nil && normalized.appleMusicMediaUserToken == nil {
-            if fm.fileExists(atPath: fileURL.path) {
-                try? fm.removeItem(at: fileURL)
+        if normalized.keys?.isEmpty != false && normalized.apiKey == nil && normalized.appleMusicMediaUserToken == nil {
+            if fm.fileExists(atPath: destination.path) {
+                try? fm.removeItem(at: destination)
             }
             return true
         }
@@ -107,38 +109,76 @@ enum CredentialsStore {
         guard let data = try? JSONEncoder().encode(normalized) else {
             return false
         }
-        return writeAtomicOwnerOnly(data, to: fileURL)
+        return writeAtomicOwnerOnly(data, to: destination)
     }
 
-    static func loadAPIKey() -> String? {
+    static func loadAPIKey(for service: String, fileURL customURL: URL? = nil) -> String? {
         ioLock.lock()
         defer { ioLock.unlock() }
-        let trimmed = loadPayloadLocked().apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let target = customURL ?? fileURL
+        let trimmed = loadPayloadLocked(from: target).keys?[service]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Migrates a legacy unscoped `apiKey` once into `keys[service]` when no scoped keys exist yet.
+    /// Callers MUST only invoke this when the active endpoint matches an official default provider URL.
+    @discardableResult
+    static func migrateLegacyAPIKeyIfNeeded(to service: String, fileURL customURL: URL? = nil) -> String? {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        let target = customURL ?? fileURL
+        var payload = loadPayloadLocked(from: target)
+        let existingScoped = payload.keys?[service]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !existingScoped.isEmpty {
+            return existingScoped
+        }
+        let hasAnyScopedKey = (payload.keys ?? [:]).values.contains {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !hasAnyScopedKey else {
+            return nil
+        }
+        let legacy = payload.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !legacy.isEmpty else {
+            return nil
+        }
+        payload.keys = [service: legacy]
+        payload.apiKey = nil
+        guard savePayloadLocked(payload, to: target) else {
+            return nil
+        }
+        return legacy
+    }
+
+    @discardableResult
+    static func saveAPIKey(_ value: String, for service: String, fileURL customURL: URL? = nil) -> Bool {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        let target = customURL ?? fileURL
+        var payload = loadPayloadLocked(from: target)
+        var keys = payload.keys ?? [:]
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        keys[service] = trimmed.isEmpty ? nil : trimmed
+        payload.keys = keys
+        payload.apiKey = nil
+        return savePayloadLocked(payload, to: target)
+    }
+
+    static func loadAppleMusicMediaUserToken(fileURL customURL: URL? = nil) -> String? {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        let target = customURL ?? fileURL
+        let trimmed = loadPayloadLocked(from: target).appleMusicMediaUserToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
     }
 
     @discardableResult
-    static func saveAPIKey(_ value: String) -> Bool {
+    static func saveAppleMusicMediaUserToken(_ value: String, fileURL customURL: URL? = nil) -> Bool {
         ioLock.lock()
         defer { ioLock.unlock() }
-        var payload = loadPayloadLocked()
-        payload.apiKey = value
-        return savePayloadLocked(payload)
-    }
-
-    static func loadAppleMusicMediaUserToken() -> String? {
-        ioLock.lock()
-        defer { ioLock.unlock() }
-        let trimmed = loadPayloadLocked().appleMusicMediaUserToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    @discardableResult
-    static func saveAppleMusicMediaUserToken(_ value: String) -> Bool {
-        ioLock.lock()
-        defer { ioLock.unlock() }
-        var payload = loadPayloadLocked()
+        let target = customURL ?? fileURL
+        var payload = loadPayloadLocked(from: target)
         payload.appleMusicMediaUserToken = value
-        return savePayloadLocked(payload)
+        return savePayloadLocked(payload, to: target)
     }
 }

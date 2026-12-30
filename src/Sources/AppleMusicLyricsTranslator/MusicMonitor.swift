@@ -5,6 +5,16 @@ import Combine
 import ImageIO
 import Accelerate
 
+// A matching response can arrive before an older, contradictory player event.
+struct PlaybackTransition {
+    let target: Bool
+    let deadline: Date
+
+    func ignores(_ reported: Bool, at now: Date) -> Bool {
+        now < deadline && reported != target
+    }
+}
+
 @MainActor
 final class MusicMonitor: ObservableObject {
     @Published private(set) var currentTrack: TrackInfo = .idle
@@ -27,11 +37,12 @@ final class MusicMonitor: ObservableObject {
     private var lastSyncDate: Date = Date()
     private var lastSyncedPosition: TimeInterval = 0
     private var lastPolledPosition: TimeInterval = -1
+    private var embeddedCheckedKey: String?
     private var lastPolledTrackKey: String = ""
     private var lastPolledDate: Date = .distantPast
     private var wasPolledPositionStale: Bool = false
-    private var optimisticPlayState: Bool?
-    private var optimisticPlayStateUntil: Date = .distantPast
+    private var transition: PlaybackTransition?
+    private var confirmationTask: Task<Void, Never>?
     private var isQueryInFlight = false
     private var pendingRefresh = false
     private var stateEpoch: UInt64 = 0
@@ -64,7 +75,11 @@ final class MusicMonitor: ObservableObject {
             var errorDict: NSDictionary?
             if let cached = cache[key] {
                 _ = cached.executeAndReturnError(&errorDict)
-                return
+                if errorDict == nil {
+                    return
+                }
+                cache.removeValue(forKey: key)
+                errorDict = nil
             }
             let source = "tell application \"\(targetAppName)\" to \(command)"
             if let script = NSAppleScript(source: source) {
@@ -238,9 +253,15 @@ final class MusicMonitor: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] notification in
-            let userInfo = notification.userInfo
+            let info = notification.userInfo
+            let strings = ["Player State", "Name", "Artist", "Album", "Store URL"].reduce(into: [String: String]()) {
+                $0[$1] = info?[$1] as? String
+            }
+            let milliseconds = (info?["Total Time"] as? NSNumber)?.doubleValue ?? 0
             Task { @MainActor in
-                self?.handleAppleMusicNotification(userInfo: userInfo)
+                var snapshot: [AnyHashable: Any] = strings
+                snapshot["Total Time"] = milliseconds
+                self?.handleAppleMusicNotification(userInfo: snapshot)
             }
         }
         distributedObservers.append(musicObs)
@@ -319,8 +340,14 @@ final class MusicMonitor: ObservableObject {
             appleMusicTrackId: adamId
         )
 
-        let isNewTrack = instantTrack.trackKey != currentTrack.trackKey || currentTrack.player != .appleMusic
+        let sameMetadata = currentTrack.legacyKey == instantTrack.legacyKey
+            && (album.isEmpty || currentTrack.album.isEmpty || album == currentTrack.album)
+            && (duration == 0 || currentTrack.duration == 0 || abs(duration - currentTrack.duration) < 2)
+        let isNewTrack = currentTrack.player != .appleMusic || !sameMetadata ||
+            (!adamId.isEmpty && !currentTrack.appleMusicTrackId.isEmpty && adamId != currentTrack.appleMusicTrackId)
+        if !isNewTrack, transition?.ignores(isPlaying, at: Date()) == true { return }
         if isNewTrack {
+            transition = nil
             let now = Date()
             stateEpoch &+= 1
             earlyPrefetchTask?.cancel()
@@ -336,6 +363,7 @@ final class MusicMonitor: ObservableObject {
             lastPolledPosition = -1
             lastPolledTrackKey = instantTrack.trackKey
             lastPolledDate = now
+            embeddedCheckedKey = nil
             currentTrack = instantTrack
             updateInterpolatedPosition(0)
             setInterpolationTimerActive(isPlaying)
@@ -374,6 +402,8 @@ final class MusicMonitor: ObservableObject {
     }
 
     func stop() {
+        confirmationTask?.cancel()
+        transition = nil
         stateEpoch &+= 1
         pendingRefresh = false
         for observer in distributedObservers {
@@ -435,7 +465,7 @@ final class MusicMonitor: ObservableObject {
 
         let queryEpoch = stateEpoch
         let preferredPlayer = currentTrack.player
-        let knownAMKey = currentTrack.player == .appleMusic ? currentTrack.trackKey : ""
+        let knownAMKey = currentTrack.player == .appleMusic ? (embeddedCheckedKey ?? "") : ""
         let knownAMLyrics = currentTrack.player == .appleMusic ? currentTrack.embeddedLyrics : ""
         let pollCache = self.pollScriptCache
         scriptQueue.async { [weak self] in
@@ -466,7 +496,8 @@ final class MusicMonitor: ObservableObject {
     }
 
     func openAutomationSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+        let pane = permissionErrorMessage?.contains("辅助功能") == true ? "Accessibility" : "Automation"
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + pane) {
             NSWorkspace.shared.open(url)
         }
     }
@@ -508,12 +539,29 @@ final class MusicMonitor: ObservableObject {
         }
     }
 
+    static func playPauseCommand(nextPlaying: Bool, player: MediaPlayerSource) -> String {
+        switch player {
+        case .appleMusic, .spotify:
+            return nextPlaying ? "play" : "pause"
+        case .qqMusic, .none:
+            return "playpause"
+        }
+    }
+
     func togglePlayPause() {
+        guard currentTrack.isRunning, currentTrack.player != .none else { return }
         // Optimistic zero-latency UI update + freeze/resume local position immediately
         let nextPlaying = !currentTrack.isPlaying
         stateEpoch &+= 1
-        optimisticPlayState = nextPlaying
-        optimisticPlayStateUntil = Date().addingTimeInterval(0.9)
+        transition = PlaybackTransition(target: nextPlaying, deadline: Date().addingTimeInterval(0.9))
+        confirmationTask?.cancel()
+        confirmationTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard !Task.isCancelled, let self, self.transition != nil else { return }
+            self.transition = nil
+            self.stateEpoch &+= 1
+            self.refreshNow()
+        }
         lastSyncedPosition = interpolatedPosition
         lastSyncDate = Date()
 
@@ -532,20 +580,18 @@ final class MusicMonitor: ObservableObject {
         )
         setInterpolationTimerActive(nextPlaying)
 
-        runControlCommand("playpause")
+        runControlCommand(Self.playPauseCommand(nextPlaying: nextPlaying, player: currentTrack.player))
     }
 
     func previousTrack() {
         stateEpoch &+= 1
-        optimisticPlayState = nil
-        optimisticPlayStateUntil = .distantPast
+        transition = nil
         runControlCommand("previous track")
     }
 
     func nextTrack() {
         stateEpoch &+= 1
-        optimisticPlayState = nil
-        optimisticPlayStateUntil = .distantPast
+        transition = nil
         runControlCommand("next track")
     }
 
@@ -689,30 +735,17 @@ final class MusicMonitor: ObservableObject {
             }
             let now = Date()
 
-            // Respect optimistic play/pause toggle briefly so an in-flight poll doesn't flicker the icon back
-            if let expectedPlaying = optimisticPlayState {
-                if track.isPlaying == expectedPlaying || now >= optimisticPlayStateUntil {
-                    optimisticPlayState = nil
-                    optimisticPlayStateUntil = .distantPast
-                } else if track.trackKey == currentTrack.trackKey {
-                    track = TrackInfo(
-                        name: track.name,
-                        artist: track.artist,
-                        album: track.album,
-                        duration: track.duration,
-                        position: interpolatedPosition,
-                        isPlaying: expectedPlaying,
-                        isRunning: track.isRunning,
-                        embeddedLyrics: track.embeddedLyrics,
-                        player: track.player,
-                        artworkURL: track.artworkURL,
-                        appleMusicTrackId: track.appleMusicTrackId
-                    )
-                }
-            }
-
-            let trackChanged = track.trackKey != currentTrack.trackKey || track.player != currentTrack.player
+            let sameRecording = track.legacyKey == currentTrack.legacyKey
+                && (currentTrack.album.isEmpty || track.album == currentTrack.album)
+                && (currentTrack.duration == 0 || abs(track.duration - currentTrack.duration) < 2)
+            let preserveID = sameRecording && currentTrack.player == .appleMusic && track.player == .appleMusic
+                && track.appleMusicTrackId.isEmpty && !currentTrack.appleMusicTrackId.isEmpty
+            let trackChanged = !preserveID && (track.trackKey != currentTrack.trackKey || track.player != currentTrack.player)
+            // Resolve the missing Apple Music ID before comparing a poll with the notification.
+            if !trackChanged, transition?.ignores(track.isPlaying, at: now) == true { return }
+            embeddedCheckedKey = track.player == .appleMusic && !track.isEmpty ? track.trackKey : nil
             if trackChanged {
+                transition = nil
                 earlyPrefetchTask?.cancel()
                 scheduledEarlyPrefetchTrackKey = ""
                 prefetchedEarlyForTrackKey = ""
@@ -723,7 +756,7 @@ final class MusicMonitor: ObservableObject {
             }
 
             // Preserve appleMusicTrackId captured from com.apple.Music.playerInfo Store URL
-            if track.player == .appleMusic && !trackChanged && track.appleMusicTrackId.isEmpty && !currentTrack.appleMusicTrackId.isEmpty {
+            if preserveID {
                 track = TrackInfo(
                     name: track.name,
                     artist: track.artist,
@@ -829,7 +862,7 @@ final class MusicMonitor: ObservableObject {
                 lastSyncDate = now
             } else {
                 let drift = abs(track.position - interpolatedPosition)
-                if trackChanged || !track.isPlaying || drift > 0.35 {
+                if trackChanged || stateChanged || !track.isPlaying || drift > 0.35 {
                     lastSyncedPosition = track.position
                     lastSyncDate = now
                     updateInterpolatedPosition(track.position)

@@ -32,7 +32,6 @@ struct ActiveResizeEdges: Equatable {
 
 enum PlaybackControlKind: Equatable {
     case previous
-    case playPause
     case next
 }
 
@@ -130,7 +129,7 @@ final class PlaybackProgressModel: ObservableObject {
 final class SmoothScrollController: NSObject {
     private weak var scrollView: NSScrollView?
     private weak var observedDocView: NSView?
-    private var docFrameObserver: NSObjectProtocol?
+    private let docFrameObserver = PanelObserver()
     private var activeRowRect: CGRect = .zero
     private var lastTrackKey: String = ""
     private var lastViewportHeight: CGFloat = 0
@@ -155,12 +154,6 @@ final class SmoothScrollController: NSObject {
         let animated: Bool
     }
     private var pendingRequest: PendingRequest?
-
-    deinit {
-        if let observer = docFrameObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-    }
 
     func isAttached(to sv: NSScrollView) -> Bool {
         scrollView === sv && observedDocView === sv.documentView && pendingRequest == nil
@@ -222,14 +215,11 @@ final class SmoothScrollController: NSObject {
 
     private func observeDocumentViewIfNeeded(_ docView: NSView) {
         guard observedDocView !== docView else { return }
-        if let observer = docFrameObserver {
-            NotificationCenter.default.removeObserver(observer)
-            docFrameObserver = nil
-        }
+        docFrameObserver.token = nil
         observedDocView = docView
         lastDocHeight = docView.bounds.height
         docView.postsFrameChangedNotifications = true
-        docFrameObserver = NotificationCenter.default.addObserver(
+        docFrameObserver.token = NotificationCenter.default.addObserver(
             forName: NSView.frameDidChangeNotification,
             object: docView,
             queue: .main
@@ -464,11 +454,13 @@ final class SmoothScrollController: NSObject {
 
         if #available(macOS 14.0, *) {
             let link = scrollView.displayLink(target: self, selector: #selector(handleDisplayLinkTick))
-            let maxFPS = Float(scrollView.window?.screen?.maximumFramesPerSecond ?? 120)
+            let screenMax = Float(scrollView.window?.screen?.maximumFramesPerSecond ?? 120)
+            let targetFPS = ProcessInfo.processInfo.isLowPowerModeEnabled ? min(60, screenMax) : screenMax
+            let minFPS = ProcessInfo.processInfo.isLowPowerModeEnabled ? min(30, targetFPS) : min(80, targetFPS)
             link.preferredFrameRateRange = CAFrameRateRange(
-                minimum: min(80, maxFPS),
-                maximum: maxFPS,
-                preferred: maxFPS
+                minimum: minFPS,
+                maximum: targetFPS,
+                preferred: targetFPS
             )
             link.add(to: .main, forMode: .common)
             displayLink = link
@@ -538,9 +530,19 @@ final class ProMotionRefreshBooster: NSObject {
     private var isPanelVisible = true
     private var isContinuousActive = false
     private var isBurstActive = false
+    private let powerStateObserver = PanelObserver()
 
     func attach(window: NSWindow) {
         self.window = window
+        powerStateObserver.token = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncDisplayLink()
+            }
+        }
         syncDisplayLink()
     }
 
@@ -585,7 +587,7 @@ final class ProMotionRefreshBooster: NSObject {
     }
 
     private func syncDisplayLink() {
-        let needLink = isPanelVisible && (isContinuousActive || isBurstActive)
+        let needLink = isPanelVisible && !ProcessInfo.processInfo.isLowPowerModeEnabled && (isContinuousActive || isBurstActive)
         if needLink {
             guard displayLink == nil, let window else { return }
             if #available(macOS 14.0, *) {
@@ -914,14 +916,8 @@ final class FloatingLyricsPanelController: NSObject, ObservableObject, NSWindowD
     private let progressModel = PlaybackProgressModel()
     private var autoHideTask: Task<Void, Never>?
     private var frameSaveTask: Task<Void, Never>?
-    private var screenParamsObserver: NSObjectProtocol?
+    private let screenParamsObserver = PanelObserver()
     private var isAutoHidden = false
-
-    deinit {
-        if let observer = screenParamsObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-    }
 
     func setup(coordinator: LyricsCoordinator, settings: AppSettings, onOpenSettings: @escaping () -> Void) {
         if panel != nil { return }
@@ -1013,7 +1009,7 @@ final class FloatingLyricsPanelController: NSObject, ObservableObject, NSWindowD
             }
         }
 
-        screenParamsObserver = NotificationCenter.default.addObserver(
+        screenParamsObserver.token = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
             queue: .main
@@ -1073,6 +1069,11 @@ final class FloatingLyricsPanelController: NSObject, ObservableObject, NSWindowD
         if progressModel.scrubRatio != nil {
             progressModel.scrubRatio = nil
         }
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let panel, panel.isVisible else { return }
+        applyPanelVisibility(panel.occlusionState.contains(.visible))
     }
 
     private func applyPanelVisibility(_ visible: Bool) {
@@ -1221,7 +1222,7 @@ final class FloatingLyricsPanelController: NSObject, ObservableObject, NSWindowD
                 panel.animator().alphaValue = 1.0
             }
         } else {
-            applyPanelVisibility(true)
+            applyPanelVisibility(panel.occlusionState.contains(.visible))
             if panel.alphaValue < 0.99 {
                 NSAnimationContext.runAnimationGroup { ctx in
                     ctx.duration = 0.2
@@ -2050,7 +2051,7 @@ private struct LyricsDisplayCollection: RandomAccessCollection {
 }
 
 private struct ActiveRowFrameKey: PreferenceKey {
-    static var defaultValue: CGRect = .zero
+    static let defaultValue: CGRect = .zero
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
         let next = nextValue()
         if next.height > 0 {
@@ -2060,7 +2061,7 @@ private struct ActiveRowFrameKey: PreferenceKey {
 }
 
 private struct LyricsContentHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
+    static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         let next = nextValue()
         if next > 0 {
@@ -2342,6 +2343,35 @@ private struct PortraitTrackHeaderView: View {
     }
 }
 
+/// Swap a single glyph at the smallest point, without cross-fading two symbols.
+private struct PlaybackSymbol: View {
+    let isPlaying: Bool
+    let size: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var displayed: Bool?
+    @State private var scale: CGFloat = 1
+
+    var body: some View {
+        Image(systemName: (displayed ?? isPlaying) ? "pause.fill" : "play.fill")
+            .font(.system(size: size, weight: .bold))
+            .contentTransition(.identity)
+            .transaction { $0.animation = nil }
+            .scaleEffect(scale)
+            .task(id: isPlaying) {
+                guard !reduceMotion, let displayed, displayed != isPlaying else {
+                    self.displayed = isPlaying
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) { scale = 1 }
+                    return
+                }
+                withAnimation(.easeIn(duration: 0.075)) { scale = 0.78 }
+                try? await Task.sleep(nanoseconds: 75_000_000)
+                guard !Task.isCancelled else { return }
+                self.displayed = isPlaying
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.76)) { scale = 1 }
+            }
+    }
+}
+
 /// iOS Apple Music-style bottom progress bar + playback controls dock for portrait orientation.
 private struct PortraitBottomDockView: View {
     @ObservedObject var musicMonitor: MusicMonitor
@@ -2390,26 +2420,13 @@ private struct PortraitBottomDockView: View {
                 .accessibilityLabel("上一首")
 
                 Button {
-                    controlPulse.trigger(.playPause)
                     musicMonitor.togglePlayPause()
                 } label: {
-                    ZStack {
-                        Image(systemName: "pause.fill")
-                            .font(.system(size: 26, weight: .bold))
-                            .opacity(isPlaying ? (controlPulse.pulsedControl == .playPause ? 0.55 : 1.0) : 0.0)
-                            .scaleEffect(isPlaying ? (controlPulse.pulsedControl == .playPause ? 0.88 : 1.0) : 0.6)
-
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 26, weight: .bold))
-                            .opacity(isPlaying ? 0.0 : (controlPulse.pulsedControl == .playPause ? 0.55 : 1.0))
-                            .scaleEffect(isPlaying ? 0.6 : (controlPulse.pulsedControl == .playPause ? 0.88 : 1.0))
-                    }
-                    .frame(width: 40, height: 36)
-                    .contentShape(Rectangle())
+                    PlaybackSymbol(isPlaying: isPlaying, size: 26)
+                        .frame(width: 40, height: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .animation(.easeInOut(duration: 0.22), value: isPlaying)
-                .animation(.easeOut(duration: 0.16), value: controlPulse.pulsedControl)
                 .help(isPlaying ? "暂停" : "播放")
                 .accessibilityLabel(isPlaying ? "暂停" : "播放")
 
@@ -2452,7 +2469,7 @@ private struct ArtworkCoverCardView: View, Equatable {
     let isExpanded: Bool
     let reduceMotion: Bool
 
-    static func == (lhs: ArtworkCoverCardView, rhs: ArtworkCoverCardView) -> Bool {
+    nonisolated static func == (lhs: ArtworkCoverCardView, rhs: ArtworkCoverCardView) -> Bool {
         lhs.artworkImage === rhs.artworkImage
             && abs(lhs.artSize - rhs.artSize) < 0.25
             && abs(lhs.cornerRadius - rhs.cornerRadius) < 0.25
@@ -2720,26 +2737,13 @@ private struct LeftArtworkColumnView: View {
                     .accessibilityLabel("上一首")
 
                     Button {
-                        controlPulse.trigger(.playPause)
                         musicMonitor.togglePlayPause()
                     } label: {
-                        ZStack {
-                            Image(systemName: "pause.fill")
-                                .font(.system(size: playIconSize, weight: .bold))
-                                .opacity(isPlaying ? (controlPulse.pulsedControl == .playPause ? 0.55 : 1.0) : 0.0)
-                                .scaleEffect(isPlaying ? (controlPulse.pulsedControl == .playPause ? 0.88 : 1.0) : 0.6)
-
-                            Image(systemName: "play.fill")
-                                .font(.system(size: playIconSize, weight: .bold))
-                                .opacity(isPlaying ? 0.0 : (controlPulse.pulsedControl == .playPause ? 0.55 : 1.0))
-                                .scaleEffect(isPlaying ? 0.6 : (controlPulse.pulsedControl == .playPause ? 0.88 : 1.0))
-                        }
-                        .frame(width: playSlot, height: max(22, controlsHeight))
-                        .contentShape(Rectangle())
+                        PlaybackSymbol(isPlaying: isPlaying, size: playIconSize)
+                            .frame(width: playSlot, height: max(22, controlsHeight))
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .animation(.easeInOut(duration: 0.22), value: isPlaying)
-                    .animation(.easeOut(duration: 0.16), value: controlPulse.pulsedControl)
                     .help(isPlaying ? "暂停" : "播放")
                     .accessibilityLabel(isPlaying ? "暂停" : "播放")
 
@@ -3494,7 +3498,7 @@ private struct LyricRowView: View, Equatable {
     let musicMonitor: MusicMonitor
     let onTap: () -> Void
 
-    static func == (lhs: LyricRowView, rhs: LyricRowView) -> Bool {
+    nonisolated static func == (lhs: LyricRowView, rhs: LyricRowView) -> Bool {
         guard lhs.line == rhs.line
             && lhs.isCurrent == rhs.isCurrent
             && lhs.nearViewport == rhs.nearViewport
@@ -3619,5 +3623,18 @@ private struct CornerArcShape: Shape {
         let center = CGPoint(x: rect.midX, y: rect.midY)
         path.addArc(center: center, radius: radius, startAngle: startAngle, endAngle: endAngle, clockwise: false)
         return path
+    }
+}
+
+
+private final class PanelObserver {
+    var token: NSObjectProtocol? {
+        willSet {
+            if let token { NotificationCenter.default.removeObserver(token) }
+        }
+    }
+
+    deinit {
+        if let token { NotificationCenter.default.removeObserver(token) }
     }
 }

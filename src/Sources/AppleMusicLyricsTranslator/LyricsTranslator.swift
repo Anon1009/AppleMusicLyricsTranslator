@@ -3,6 +3,7 @@ import CryptoKit
 
 enum TranslationError: LocalizedError {
     case missingAPIKey
+    case incomplete(Int)
     case invalidURL
     case httpError(Int, String)
     case emptyResponse
@@ -10,6 +11,8 @@ enum TranslationError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .incomplete(let count):
+            return "本批仍缺少 \(count) 行译文，请重试"
         case .missingAPIKey:
             return "请先在设置中填写 API Key"
         case .invalidURL:
@@ -43,6 +46,11 @@ actor LyricsCache {
         let savedAt: Date
     }
 
+    struct CachedContentTranslations: Codable {
+        let byNormalizedOriginal: [String: String]
+        let updatedAt: Date
+    }
+
     private let cacheDir: URL
     private let fetchedDir: URL
     private let prefsDir: URL
@@ -51,6 +59,8 @@ actor LyricsCache {
 
     private var memLyrics: [String: CachedTrackLyrics] = [:]
     private var memLyricsOrder: [String] = []
+    private var memContent: [String: CachedContentTranslations] = [:]
+    private var memContentOrder: [String] = []
     private var memFetched: [String: CachedFetchedEntry] = [:]
     private var memFetchedOrder: [String] = []
     private var memPrefs: [String: TrackPreferences] = [:]
@@ -58,9 +68,14 @@ actor LyricsCache {
     private var lastPruneDate: Date = .distantPast
     private var writesSincePrune: Int = 0
 
-    init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let rootDir = appSupport.appendingPathComponent("AppleMusicLyricsTranslator", isDirectory: true)
+    init(rootDir customRoot: URL? = nil) {
+        let rootDir: URL
+        if let customRoot {
+            rootDir = customRoot
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            rootDir = appSupport.appendingPathComponent("AppleMusicLyricsTranslator", isDirectory: true)
+        }
         self.cacheDir = rootDir.appendingPathComponent("cache", isDirectory: true)
         self.fetchedDir = rootDir.appendingPathComponent("fetched", isDirectory: true)
         self.prefsDir = rootDir.appendingPathComponent("prefs", isDirectory: true)
@@ -114,22 +129,90 @@ actor LyricsCache {
         memPrefs[key] = prefs
     }
 
-    func load(trackKey: String, rawHash: String) -> CachedTrackLyrics? {
+    private func rememberContent(_ entry: CachedContentTranslations, forKey key: String) {
+        if memContent[key] != nil {
+            memContentOrder.removeAll { $0 == key }
+        } else if memContentOrder.count >= Self.maxMemLyricsCount {
+            let evicted = memContentOrder.removeFirst()
+            memContent.removeValue(forKey: evicted)
+        }
+        memContentOrder.append(key)
+        memContent[key] = entry
+    }
+
+    private func contentFileURL(forKey key: String) -> URL {
+        cacheDir.appendingPathComponent("content_\(key).json")
+    }
+
+    func load(trackKey: String, rawHash: String, legacyTrackKey: String? = nil, legacyRawHash: String? = nil) -> CachedTrackLyrics? {
+        if let exact = loadExact(trackKey: trackKey, rawHash: rawHash) {
+            return exact
+        }
+        // Seamless v1.4.2 migration: inherit previously paid AI translations under old `legacyKey` + `legacyRawHash`
+        // and promote a copy into the scoped `(trackKey, rawHash)` slot.
+        let fallbackTrack = legacyTrackKey ?? trackKey
+        let fallbackHash = legacyRawHash ?? rawHash
+        if (fallbackTrack != trackKey || fallbackHash != rawHash),
+           let legacyHit = loadExact(trackKey: fallbackTrack, rawHash: fallbackHash) {
+            let promoted = CachedTrackLyrics(
+                trackKey: trackKey,
+                rawLyricsHash: rawHash,
+                source: legacyHit.source,
+                isSynced: legacyHit.isSynced,
+                language: legacyHit.language,
+                lines: legacyHit.lines,
+                updatedAt: legacyHit.updatedAt
+            )
+            save(promoted)
+            return promoted
+        }
+        return nil
+    }
+
+    private func loadExact(trackKey: String, rawHash: String) -> CachedTrackLyrics? {
         let key = cacheKey(trackKey: trackKey, rawHash: rawHash)
-        if let hit = memLyrics[key] {
+        if let hit = memLyrics[key], hit.lines.allSatisfy({ $0.hasTranslation }) {
             rememberLyrics(hit, forKey: key)
             return hit
         }
         let url = fileURL(forKey: key)
         guard let data = try? Data(contentsOf: url),
-              let decoded = try? decoder.decode(CachedTrackLyrics.self, from: data) else {
+              let decoded = try? decoder.decode(CachedTrackLyrics.self, from: data), decoded.lines.allSatisfy({ $0.hasTranslation }) else {
             return nil
         }
         rememberLyrics(decoded, forKey: key)
         return decoded
     }
 
-    func save(_ entry: CachedTrackLyrics) {
+    func loadContentTranslations(forContentKey key: String) -> [String: String]? {
+        if let hit = memContent[key] {
+            rememberContent(hit, forKey: key)
+            return hit.byNormalizedOriginal
+        }
+        let url = contentFileURL(forKey: key)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? decoder.decode(CachedContentTranslations.self, from: data),
+              !decoded.byNormalizedOriginal.isEmpty else {
+            return nil
+        }
+        rememberContent(decoded, forKey: key)
+        return decoded.byNormalizedOriginal
+    }
+
+    func saveContentTranslations(_ map: [String: String], forContentKey key: String) {
+        guard !Task.isCancelled, !map.isEmpty else { return }
+        let entry = CachedContentTranslations(byNormalizedOriginal: map, updatedAt: Date())
+        rememberContent(entry, forKey: key)
+        let url = contentFileURL(forKey: key)
+        if let data = try? encoder.encode(entry) {
+            try? data.write(to: url, options: .atomic)
+            writesSincePrune += 1
+            pruneDiskCachesIfNeeded()
+        }
+    }
+
+    func save(_ entry: CachedTrackLyrics, contentKey: String? = nil) {
+        guard !Task.isCancelled, entry.lines.allSatisfy({ $0.hasTranslation }) else { return }
         let key = cacheKey(trackKey: entry.trackKey, rawHash: entry.rawLyricsHash)
         rememberLyrics(entry, forKey: key)
         let url = fileURL(forKey: key)
@@ -138,32 +221,70 @@ actor LyricsCache {
             writesSincePrune += 1
             pruneDiskCachesIfNeeded()
         }
+        if let contentKey {
+            var map: [String: String] = [:]
+            map.reserveCapacity(entry.lines.count)
+            for line in entry.lines {
+                let norm = LyricsTranslator.normalizeLyricLineForReuse(line.original)
+                if !norm.isEmpty, let zh = line.translation?.trimmingCharacters(in: .whitespacesAndNewlines), !zh.isEmpty {
+                    map[norm] = zh
+                }
+            }
+            if !map.isEmpty {
+                saveContentTranslations(map, forContentKey: contentKey)
+            }
+        }
     }
 
-    func loadTrackPreferences(trackKey: String) -> TrackPreferences {
+    func loadTrackPreferences(trackKey: String, legacyKey: String? = nil) -> TrackPreferences {
         let key = hashText(trackKey)
         if let hit = memPrefs[key] {
             rememberPrefs(hit, forKey: key)
             return hit
         }
+        let fm = FileManager.default
         let url = prefsURL(forKey: key)
-        guard let data = try? Data(contentsOf: url),
-              let prefs = try? decoder.decode(TrackPreferences.self, from: data) else {
-            let empty = TrackPreferences()
-            rememberPrefs(empty, forKey: key)
-            return empty
+        if fm.fileExists(atPath: url.path) {
+            let prefs = (try? Data(contentsOf: url)).flatMap { try? decoder.decode(TrackPreferences.self, from: $0) } ?? TrackPreferences()
+            rememberPrefs(prefs, forKey: key)
+            return prefs
         }
-        rememberPrefs(prefs, forKey: key)
-        return prefs
+        if let legacyKey, !legacyKey.isEmpty, legacyKey != trackKey {
+            let legacyURL = prefsURL(forKey: hashText(legacyKey))
+            if let data = try? Data(contentsOf: legacyURL),
+               let legacyPrefs = try? decoder.decode(TrackPreferences.self, from: data),
+               (legacyPrefs.timeOffset != 0.0 || legacyPrefs.manualRawLyrics != nil) {
+                // Promote a copy to the scoped trackKey so future loads and clears stay isolated per recording.
+                if let encoded = try? encoder.encode(legacyPrefs) {
+                    try? encoded.write(to: url, options: .atomic)
+                }
+                rememberPrefs(legacyPrefs, forKey: key)
+                return legacyPrefs
+            }
+        }
+        let empty = TrackPreferences()
+        rememberPrefs(empty, forKey: key)
+        return empty
     }
 
-    func saveTrackPreferences(_ prefs: TrackPreferences, trackKey: String) {
+    func saveTrackPreferences(_ prefs: TrackPreferences, trackKey: String, legacyKey: String? = nil) {
         let key = hashText(trackKey)
         rememberPrefs(prefs, forKey: key)
         let url = prefsURL(forKey: key)
         let isEmpty = prefs.timeOffset == 0.0 && prefs.manualRawLyrics == nil
         if isEmpty {
-            try? FileManager.default.removeItem(at: url)
+            let hasLegacyFile: Bool = {
+                guard let legacyKey, !legacyKey.isEmpty, legacyKey != trackKey else { return false }
+                return FileManager.default.fileExists(atPath: prefsURL(forKey: hashText(legacyKey)).path)
+            }()
+            if hasLegacyFile {
+                // Persist an explicit empty tombstone so clearing overrides/offsets never resurrects legacy prefs.
+                if let data = try? encoder.encode(prefs) {
+                    try? data.write(to: url, options: .atomic)
+                }
+            } else {
+                try? FileManager.default.removeItem(at: url)
+            }
             return
         }
         if let data = try? encoder.encode(prefs) {
@@ -215,7 +336,7 @@ actor LyricsCache {
     }
 
     func saveFetched(_ fetched: FetchedLyrics, trackKey: String, preferredSource: PreferredLyricsSource, hasAppleMusicToken: Bool) {
-        guard fetched.source != .manual, fetched.source != .embedded, !fetched.lines.isEmpty else { return }
+        guard !Task.isCancelled, fetched.source != .manual, fetched.source != .embedded, !fetched.lines.isEmpty else { return }
         let key = fetchedCacheKey(trackKey: trackKey, preferredSource: preferredSource, hasAppleMusicToken: hasAppleMusicToken)
         let entry = CachedFetchedEntry(fetched: fetched, savedAt: Date())
         rememberFetched(entry, forKey: key)
@@ -308,6 +429,8 @@ actor LyricsCache {
     func clearAll() {
         memLyrics.removeAll()
         memLyricsOrder.removeAll()
+        memContent.removeAll()
+        memContentOrder.removeAll()
         memFetched.removeAll()
         memFetchedOrder.removeAll()
         for dir in [cacheDir, fetchedDir] {
@@ -429,7 +552,7 @@ enum LyricsTranslator {
         return keyRedactionRegex.stringByReplacingMatches(in: message, range: range, withTemplate: "$1[REDACTED]")
     }
 
-    private static let session: URLSession = {
+    @TaskLocal static var session: URLSession = {
         let config = URLSessionConfiguration.default
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -440,12 +563,322 @@ enum LyricsTranslator {
         return URLSession(configuration: config)
     }()
 
+    static func normalizeLyricLineForReuse(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return trimmed
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .lowercased()
+    }
+
+    static func contentCacheKey(trackKey: String, language: SongLanguage, config: ProviderConfig) -> String {
+        let raw = "content|\(trackKey)|\(language.rawValue)|\(config.preset.rawValue)|\(config.model)|\(config.baseURL)"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func extractReusableTranslations(from lines: [LyricLine]) -> [String: String] {
+        var map: [String: String] = [:]
+        map.reserveCapacity(lines.count)
+        for line in lines {
+            guard let zh = line.translation?.trimmingCharacters(in: .whitespacesAndNewlines), !zh.isEmpty else { continue }
+            let norm = normalizeLyricLineForReuse(line.original)
+            if !norm.isEmpty {
+                map[norm] = zh
+            }
+        }
+        return map
+    }
+
+    static func applyReusableTranslations(_ map: [String: String], to lines: [LyricLine]) -> (lines: [LyricLine], filledCount: Int) {
+        guard !map.isEmpty, !lines.isEmpty else { return (lines, 0) }
+        var updated = lines
+        var filled = 0
+        for idx in updated.indices where !updated[idx].hasTranslation {
+            let norm = normalizeLyricLineForReuse(updated[idx].original)
+            if !norm.isEmpty, let zh = map[norm] {
+                updated[idx].translation = zh
+                filled += 1
+            }
+        }
+        return (updated, filled)
+    }
+
+    /// Merges translations produced for a canonical `[LyricLine]` list onto another caller's `[LyricLine]`
+    /// list (preserving the caller's own timestamps, `words`, `id`, and existing `kana`/`romaji`).
+    static func mergeTranslatedLines(from source: [LyricLine], into target: [LyricLine]) -> [LyricLine] {
+        guard !target.isEmpty else { return target }
+        var out = target
+        if source.count == target.count {
+            var aligned = true
+            for i in out.indices {
+                if normalizeLyricLineForReuse(source[i].original) != normalizeLyricLineForReuse(out[i].original) {
+                    aligned = false
+                    break
+                }
+            }
+            if aligned {
+                for i in out.indices {
+                    if let zh = source[i].translation?.trimmingCharacters(in: .whitespacesAndNewlines), !zh.isEmpty {
+                        out[i].translation = zh
+                    }
+                    if out[i].kana == nil, let k = source[i].kana { out[i].kana = k }
+                    if out[i].romaji == nil, let r = source[i].romaji { out[i].romaji = r }
+                }
+                return out
+            }
+        }
+        let byNorm = extractReusableTranslations(from: source)
+        return applyReusableTranslations(byNorm, to: out).lines
+    }
+
+    /// Coalesces identical in-flight LLM translation requests (e.g. background prefetch + active track switch,
+    /// or plain LRC + concurrent TTML/AMLL upgrade with identical lyric lines) so only one API call runs.
+    actor TranslationDeduplicator {
+        static let shared = TranslationDeduplicator()
+
+        private struct Subscriber {
+            let targetLines: [LyricLine]
+            let onProgress: @Sendable (String) -> Void
+            let onPartialUpdate: @Sendable ([LyricLine]) -> Void
+            let continuation: CheckedContinuation<[LyricLine], Error>
+        }
+
+        private final class InFlightGroup {
+            var subscribers: [UUID: Subscriber] = [:]
+            var latestProgress: String?
+            var latestLines: [LyricLine]?
+            var workerTask: Task<Void, Never>?
+        }
+
+        private var groups: [String: InFlightGroup] = [:]
+        private var subscriberKey: [UUID: String] = [:]
+        private var earlyCancelled: Set<UUID> = []
+
+        func deduplicatedTranslate(
+            key: String,
+            lines: [LyricLine],
+            trackTitle: String,
+            artist: String,
+            language: SongLanguage,
+            priorityLineIndex: Int,
+            preserveExisting: Bool,
+            config: ProviderConfig,
+            onProgress: @escaping @Sendable (String) -> Void,
+            onPartialUpdate: @escaping @Sendable ([LyricLine]) -> Void
+        ) async throws -> [LyricLine] {
+            let subID = UUID()
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    self.register(
+                        subID: subID,
+                        key: key,
+                        lines: lines,
+                        trackTitle: trackTitle,
+                        artist: artist,
+                        language: language,
+                        priorityLineIndex: priorityLineIndex,
+                        preserveExisting: preserveExisting,
+                        config: config,
+                        onProgress: onProgress,
+                        onPartialUpdate: onPartialUpdate,
+                        continuation: continuation
+                    )
+                }
+            } onCancel: {
+                Task {
+                    await self.cancelSubscriber(subID)
+                }
+            }
+        }
+
+        private func register(
+            subID: UUID,
+            key: String,
+            lines: [LyricLine],
+            trackTitle: String,
+            artist: String,
+            language: SongLanguage,
+            priorityLineIndex: Int,
+            preserveExisting: Bool,
+            config: ProviderConfig,
+            onProgress: @escaping @Sendable (String) -> Void,
+            onPartialUpdate: @escaping @Sendable ([LyricLine]) -> Void,
+            continuation: CheckedContinuation<[LyricLine], Error>
+        ) {
+            if earlyCancelled.remove(subID) != nil || Task.isCancelled {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+
+            let sub = Subscriber(
+                targetLines: lines,
+                onProgress: onProgress,
+                onPartialUpdate: onPartialUpdate,
+                continuation: continuation
+            )
+
+            if let existing = groups[key] {
+                existing.subscribers[subID] = sub
+                subscriberKey[subID] = key
+                if let prog = existing.latestProgress {
+                    onProgress(prog)
+                }
+                if let partial = existing.latestLines {
+                    onPartialUpdate(LyricsTranslator.mergeTranslatedLines(from: partial, into: lines))
+                }
+                return
+            }
+
+            let group = InFlightGroup()
+            group.subscribers[subID] = sub
+            groups[key] = group
+            subscriberKey[subID] = key
+
+            // Use `Task` (not `Task.detached`) so `@TaskLocal LyricsTranslator.session` is preserved.
+            group.workerTask = Task {
+                do {
+                    let translated = try await LyricsTranslator.executeTranslateLines(
+                        lines,
+                        trackTitle: trackTitle,
+                        artist: artist,
+                        language: language,
+                        priorityLineIndex: priorityLineIndex,
+                        preserveExisting: preserveExisting,
+                        config: config,
+                        onProgress: { progress in
+                            Task { await self.broadcastProgress(progress, forKey: key) }
+                        },
+                        onPartialUpdate: { partial in
+                            Task { await self.broadcastPartial(partial, forKey: key) }
+                        }
+                    )
+                    self.complete(key: key, result: .success(translated))
+                } catch {
+                    self.complete(key: key, result: .failure(error))
+                }
+            }
+        }
+
+        private func broadcastProgress(_ progress: String, forKey key: String) {
+            guard let group = groups[key] else { return }
+            group.latestProgress = progress
+            for sub in group.subscribers.values {
+                sub.onProgress(progress)
+            }
+        }
+
+        private func broadcastPartial(_ partial: [LyricLine], forKey key: String) {
+            guard let group = groups[key] else { return }
+            group.latestLines = partial
+            for sub in group.subscribers.values {
+                sub.onPartialUpdate(LyricsTranslator.mergeTranslatedLines(from: partial, into: sub.targetLines))
+            }
+        }
+
+        private func complete(key: String, result: Result<[LyricLine], Error>) {
+            guard let group = groups.removeValue(forKey: key) else { return }
+            let subs = group.subscribers
+            group.subscribers.removeAll()
+            for (subID, sub) in subs {
+                subscriberKey.removeValue(forKey: subID)
+                switch result {
+                case .success(let translated):
+                    sub.continuation.resume(returning: LyricsTranslator.mergeTranslatedLines(from: translated, into: sub.targetLines))
+                case .failure(let error):
+                    sub.continuation.resume(throwing: error)
+                }
+            }
+        }
+
+        private func cancelSubscriber(_ subID: UUID) {
+            guard let key = subscriberKey.removeValue(forKey: subID),
+                  let group = groups[key],
+                  let sub = group.subscribers.removeValue(forKey: subID) else {
+                earlyCancelled.insert(subID)
+                return
+            }
+            sub.continuation.resume(throwing: CancellationError())
+            if group.subscribers.isEmpty {
+                groups.removeValue(forKey: key)
+                group.workerTask?.cancel()
+            }
+        }
+    }
+
+    private static func dedupeKey(
+        lines: [LyricLine],
+        language: SongLanguage,
+        preserveExisting: Bool,
+        config: ProviderConfig
+    ) -> String {
+        var sig = "\(language.rawValue)|\(config.preset.rawValue)|\(config.baseURL)|\(config.model)|p:\(preserveExisting ? 1 : 0)\n"
+        sig.reserveCapacity(lines.count * 24)
+        for line in lines {
+            sig.append(normalizeLyricLineForReuse(line.original))
+            if preserveExisting, let zh = line.translation?.trimmingCharacters(in: .whitespacesAndNewlines), !zh.isEmpty {
+                sig.append("=>")
+                sig.append(zh)
+            }
+            sig.append("\n")
+        }
+        let digest = SHA256.hash(data: Data(sig.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     static func translateLines(
         _ lines: [LyricLine],
         trackTitle: String,
         artist: String,
         language: SongLanguage,
         priorityLineIndex: Int = 0,
+        preserveExisting: Bool = false,
+        bypassDedupe: Bool = false,
+        config: ProviderConfig,
+        onProgress: @escaping @Sendable (String) -> Void,
+        onPartialUpdate: @escaping @Sendable ([LyricLine]) -> Void
+    ) async throws -> [LyricLine] {
+        guard !lines.isEmpty else { return lines }
+        if config.preset.requiresAPIKey && config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw TranslationError.missingAPIKey
+        }
+        if bypassDedupe {
+            return try await executeTranslateLines(
+                lines,
+                trackTitle: trackTitle,
+                artist: artist,
+                language: language,
+                priorityLineIndex: priorityLineIndex,
+                preserveExisting: preserveExisting,
+                config: config,
+                onProgress: onProgress,
+                onPartialUpdate: onPartialUpdate
+            )
+        }
+        let key = dedupeKey(lines: lines, language: language, preserveExisting: preserveExisting, config: config)
+        return try await TranslationDeduplicator.shared.deduplicatedTranslate(
+            key: key,
+            lines: lines,
+            trackTitle: trackTitle,
+            artist: artist,
+            language: language,
+            priorityLineIndex: priorityLineIndex,
+            preserveExisting: preserveExisting,
+            config: config,
+            onProgress: onProgress,
+            onPartialUpdate: onPartialUpdate
+        )
+    }
+
+    private static func executeTranslateLines(
+        _ lines: [LyricLine],
+        trackTitle: String,
+        artist: String,
+        language: SongLanguage,
+        priorityLineIndex: Int = 0,
+        preserveExisting: Bool = false,
         config: ProviderConfig,
         onProgress: @escaping @Sendable (String) -> Void,
         onPartialUpdate: @escaping @Sendable ([LyricLine]) -> Void
@@ -469,7 +902,9 @@ enum LyricsTranslator {
 
             let start = chunkIndex * chunkSize
             let end = min(start + chunkSize, lines.count)
-            let slice = Array(lines[start..<end])
+            let slice = lines[start..<end].filter { !preserveExisting || !$0.hasTranslation }
+            if slice.isEmpty { continue }
+            let requested = Set(slice.map(\.id))
 
             onProgress(totalChunks > 1 ? "AI 流式翻译中 (\(stepIndex + 1)/\(totalChunks))…" : "AI 流式翻译中…")
 
@@ -484,7 +919,7 @@ enum LyricsTranslator {
                 language: language,
                 config: config,
                 onIncrementalItems: { newItems in
-                    for item in newItems {
+                    for item in newItems where requested.contains(item.i) {
                         streamLookup[item.i] = item
                     }
                     let now = Date()
@@ -497,11 +932,24 @@ enum LyricsTranslator {
             )
 
             var lookup: [Int: TranslatedItem] = streamLookup
-            for item in items {
+            for item in items where requested.contains(item.i) {
                 lookup[item.i] = item
             }
 
+            let missing = slice.filter { lookup[$0.id]?.zh?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true }
+            if !missing.isEmpty {
+                try Task.checkCancellation()
+                let retry = try await translateBatch(missing, trackTitle: trackTitle, artist: artist,
+                                                     language: language, config: config, onIncrementalItems: { _ in })
+                let ids = Set(missing.map(\.id))
+                for item in retry where ids.contains(item.i) { lookup[item.i] = item }
+            }
             Self.applyLookup(lookup, into: &result, range: start..<end)
+            let count = slice.filter { lookup[$0.id]?.zh?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true }.count
+            if count > 0 {
+                onPartialUpdate(result)
+                throw TranslationError.incomplete(count)
+            }
             onPartialUpdate(result)
         }
 
@@ -747,7 +1195,7 @@ enum LyricsTranslator {
         if let urlErr = error as? URLError, urlErr.code == .cancelled { return false }
         if let trErr = error as? TranslationError {
             switch trErr {
-            case .missingAPIKey, .invalidURL:
+            case .missingAPIKey, .invalidURL, .incomplete:
                 return false
             case .httpError(let code, _):
                 return code != 401 && code != 403 && code != 429
@@ -807,18 +1255,7 @@ enum LyricsTranslator {
         guard let probeURL = URL(string: "\(base)/models/\(cleanModel)\(suffix)") else {
             throw TranslationError.invalidURL
         }
-        let isOfficialGoogle = probeURL.host?.lowercased() == "generativelanguage.googleapis.com"
-        let finalURL: URL
-        if isOfficialGoogle {
-            finalURL = probeURL
-        } else {
-            let sep = streaming ? "&" : "?"
-            guard let customURL = URL(string: "\(base)/models/\(cleanModel)\(suffix)\(sep)key=\(key)") else {
-                throw TranslationError.invalidURL
-            }
-            finalURL = customURL
-        }
-        var request = URLRequest(url: finalURL)
+        var request = URLRequest(url: probeURL)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !key.isEmpty {

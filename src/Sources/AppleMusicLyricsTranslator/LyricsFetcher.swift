@@ -2191,9 +2191,7 @@ enum LyricsFetcher {
                 let lines = LRCParser.parseTTML(ttml)
                 if !lines.isEmpty {
                     let hasSyllables = lines.contains { !($0.words?.isEmpty ?? true) }
-                    let hasBuiltInTrans = lines.filter {
-                        !LRCParser.isCreditLine($0.original) && !($0.translation?.isEmpty ?? true)
-                    }.count >= 3
+                    let hasBuiltInTrans = lines.allSatisfy { $0.hasTranslation }
                     return FetchedLyrics(
                         rawText: ttml,
                         translatedRawText: nil,
@@ -2235,9 +2233,7 @@ enum LyricsFetcher {
                 let lines = LRCParser.parseTTML(ttml)
                 guard !lines.isEmpty else { continue }
                 let hasSyllables = lines.contains { !($0.words?.isEmpty ?? true) }
-                let hasBuiltInTrans = lines.filter {
-                    !LRCParser.isCreditLine($0.original) && !($0.translation?.isEmpty ?? true)
-                }.count >= 3
+                let hasBuiltInTrans = lines.allSatisfy { $0.hasTranslation }
 
                 let fetched = FetchedLyrics(
                     rawText: ttml,
@@ -2476,7 +2472,7 @@ enum LyricsFetcher {
             !LRCParser.isCreditLine($0.original) && !($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         }.count
         let contentCount = max(1, ttmlLines.filter { !LRCParser.isCreditLine($0.original) }.count)
-        let ttmlHasOwnTranslation = ttmlBuiltInTransCount >= 3 && Double(ttmlBuiltInTransCount) / Double(contentCount) >= 0.35
+        let ttmlHasOwnTranslation = ttmlBuiltInTransCount == contentCount
 
         let finalLines: [LyricLine]
         let hasTrans: Bool

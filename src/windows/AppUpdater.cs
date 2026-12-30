@@ -144,7 +144,7 @@ public sealed class AppUpdater
                 return info.Split('+')[0];
             }
             var v = Assembly.GetExecutingAssembly().GetName().Version;
-            return v is not null ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.4.2";
+            return v is not null ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.4.3";
         }
     }
 

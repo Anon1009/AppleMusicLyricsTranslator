@@ -16,6 +16,10 @@ let package = Package(
         .executableTarget(
             name: "AppleMusicLyricsTranslator",
             path: "Sources/AppleMusicLyricsTranslator"
+        ),
+        .testTarget(
+            name: "LyricsTests",
+            dependencies: ["AppleMusicLyricsTranslator"]
         )
     ]
 )
